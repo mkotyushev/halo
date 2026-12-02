@@ -29,7 +29,7 @@ from halo.log import configure_cli_logging
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
-from scripts.before_training.vision_dedup import (
+from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
     EvalDedupIndex,

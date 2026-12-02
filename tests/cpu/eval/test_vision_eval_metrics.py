@@ -7,7 +7,7 @@ import pytest
 from datasets import Dataset
 from PIL import Image
 
-from scripts.before_training.vision_dedup import (
+from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
     EvalDedupIndex,
