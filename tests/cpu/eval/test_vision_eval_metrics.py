@@ -7,8 +7,7 @@ import pytest
 from datasets import Dataset
 from PIL import Image
 
-from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
-from halo.data.vlm_render import extract_conversation_images
+from halo.data.pipeline.vlm_rows import build_vlm_history
 from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
@@ -229,14 +228,12 @@ def test_halo_vlm_dataset_schema_supports_mixed_image_and_text_rows():
     assert ds[0]["confidence"] == pytest.approx(1.0)
     assert ds[1]["confidence"] == pytest.approx(0.5)
 
-    # Verify both image and text-only rows pass directly through Halo's VLM normalizer and image extractor.
-    norm_img = normalize_vlm_conversation(ds[0], conversation_field="messages")
-    conv_img, imgs_0 = extract_conversation_images(norm_img, system_prompt=None)
+    # Verify both image and text-only rows pass directly through Halo's VLM history builder.
+    conv_img, imgs_0 = build_vlm_history(ds[0]["messages"], ds[0]["images"])
     assert len(imgs_0) == 1 and imgs_0[0].size == (64, 64)
     assert conv_img[0]["role"] == "system"
 
-    norm_txt = normalize_vlm_conversation(ds[1], conversation_field="messages")
-    conv_txt, imgs_1 = extract_conversation_images(norm_txt, system_prompt=None)
+    conv_txt, imgs_1 = build_vlm_history(ds[1]["messages"], ds[1]["images"])
     assert imgs_1 == []
     assert conv_txt[-1]["role"] == "assistant"
 
