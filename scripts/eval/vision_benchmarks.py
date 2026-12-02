@@ -257,10 +257,99 @@ def load_countbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) ->
     return items
 
 
+COCO_80_CLASSES: tuple[str, ...] = (
+    "person",
+    "bicycle",
+    "car",
+    "motorcycle",
+    "airplane",
+    "bus",
+    "train",
+    "truck",
+    "boat",
+    "traffic light",
+    "fire hydrant",
+    "stop sign",
+    "parking meter",
+    "bench",
+    "bird",
+    "cat",
+    "dog",
+    "horse",
+    "sheep",
+    "cow",
+    "elephant",
+    "bear",
+    "zebra",
+    "giraffe",
+    "backpack",
+    "umbrella",
+    "handbag",
+    "tie",
+    "suitcase",
+    "frisbee",
+    "skis",
+    "snowboard",
+    "sports ball",
+    "kite",
+    "baseball bat",
+    "baseball glove",
+    "skateboard",
+    "surfboard",
+    "tennis racket",
+    "bottle",
+    "wine glass",
+    "cup",
+    "fork",
+    "knife",
+    "spoon",
+    "bowl",
+    "banana",
+    "apple",
+    "sandwich",
+    "orange",
+    "broccoli",
+    "carrot",
+    "hot dog",
+    "pizza",
+    "donut",
+    "cake",
+    "chair",
+    "couch",
+    "potted plant",
+    "bed",
+    "dining table",
+    "toilet",
+    "tv",
+    "laptop",
+    "mouse",
+    "remote",
+    "keyboard",
+    "cell phone",
+    "microwave",
+    "oven",
+    "toaster",
+    "sink",
+    "refrigerator",
+    "book",
+    "clock",
+    "vase",
+    "scissors",
+    "teddy bear",
+    "hair drier",
+    "toothbrush",
+)
+
+
 def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
     """Load held-out COCO-val2017 detection items (1 present + 1 absent distractor query per image)."""
-    ds = load_dataset("detection-datasets/coco", split="val")
-    cat_names: list[str] = list(ds.features["objects"]["category"].feature.names)
+    ds = load_dataset(
+        "detection-datasets/coco",
+        data_files={"val": "data/val-*.parquet"},
+        split="val",
+    )
+    cat_feature = ds.features["objects"]["category"].feature
+    cat_names: list[str] = list(getattr(cat_feature, "names", None) or COCO_80_CLASSES)
     rng = random.Random(DEFAULT_SAMPLING_SEED)
     indices = list(range(len(ds)))
     rng.shuffle(indices)
@@ -502,7 +591,11 @@ def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[
     for subject in MMMU_SUBJECTS:
         if len(items) >= limit:
             break
-        ds = load_dataset("MMMU/MMMU", subject, split="validation")
+        ds = load_dataset(
+            "MMMU/MMMU",
+            data_files={"validation": f"{subject}/validation-*.parquet"},
+            split="validation",
+        )
         mcq_indices = [i for i in range(len(ds)) if ds[i].get("question_type") == "multiple-choice"]
         rng.shuffle(mcq_indices)
         for idx in mcq_indices[:per_subject]:
