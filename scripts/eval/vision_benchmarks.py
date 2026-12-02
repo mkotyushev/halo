@@ -93,12 +93,12 @@ TASK_DEFAULT_LIMITS: dict[str, int] = {
 }
 
 TASK_MAX_NEW_TOKENS: dict[str, int] = {
-    "refcoco_m": 64,
+    "refcoco_m": 128,
     "countbench": 32,
     "coco_det": 256,
     "ocrbench": 64,
     "cvbench": 32,
-    "behavior_ground": 64,
+    "behavior_ground": 128,
     "behavior_vqa": 32,
     "mmmu": 32,
     "realworldqa": 48,
