@@ -77,6 +77,9 @@ INFERENCE_TOOL_LOADERS = (
     ("halo/entrypoints/reward_scoring.py", "load_reward_model"),
     ("halo/data/deduplication.py", "compute_embeddings"),
     ("halo/checkpoint/tools/bf16_conversion.py", "_load_verified"),
+    ("scripts/eval/run_vision_eval.py", "load_eval_model"),
+    ("scripts/profiling/probe_vfm_correspondence.py", "load_student_vision_modules"),
+    ("scripts/before_training/build_vision_dataset.py", "load_replay_base_model"),
 )
 
 # No forward exists in these files, and ``state_dict`` omits non-persistent buffers, so an unrepaired one reaches

@@ -1,0 +1,699 @@
+"""Deterministic, tokenless loaders for the two-tier vision perception and general retention eval suite."""
+
+from __future__ import annotations
+
+import ast
+import json
+import random
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+from datasets import load_dataset
+from huggingface_hub import hf_hub_download
+from PIL import Image
+
+from scripts.eval.vision_metrics import pixel_xywh_to_norm1000, pixel_xyxy_to_norm1000
+
+DEFAULT_SAMPLING_SEED = 20261202
+DEFAULT_MAX_IMAGE_SIDE = 1024
+
+BEHAVIOR_REPO_ID = "behavior-spatial-benchmark/BEHAVIOR-Spatial"
+BEHAVIOR_IR_TASKS: tuple[str, ...] = (
+    "place_bowl_in_cabinet",
+    "place_carving_knife",
+    "place_tupperware_in_fridge",
+    "reach_dice",
+    "reach_food_item",
+    "reach_hardback_from_bookcase",
+    "reach_item",
+    "reach_paperback_book",
+    "reach_pizza_plate",
+    "reach_plate",
+    "reach_soda_can",
+    "reach_storage_box",
+    "reach_tool",
+    "reach_toys",
+)
+
+MMMU_SUBJECTS: tuple[str, ...] = (
+    "Accounting",
+    "Agriculture",
+    "Architecture_and_Engineering",
+    "Art",
+    "Art_Theory",
+    "Basic_Medical_Science",
+    "Biology",
+    "Chemistry",
+    "Clinical_Medicine",
+    "Computer_Science",
+    "Design",
+    "Diagnostics_and_Laboratory_Medicine",
+    "Economics",
+    "Electronics",
+    "Energy_and_Power",
+    "Finance",
+    "Geography",
+    "History",
+    "Literature",
+    "Manage",
+    "Marketing",
+    "Materials",
+    "Math",
+    "Mechanical_Engineering",
+    "Music",
+    "Pharmacy",
+    "Physics",
+    "Psychology",
+    "Public_Health",
+    "Sociology",
+)
+
+TIER1_TASKS: tuple[str, ...] = ("refcoco_m", "countbench", "coco_det", "ocrbench", "cvbench")
+TIER2_TASKS: tuple[str, ...] = ("behavior_ground", "behavior_vqa")
+RETENTION_TASKS: tuple[str, ...] = ("mmmu", "realworldqa", "mmlu_pro", "ifeval")
+ALL_BUILTIN_TASKS: tuple[str, ...] = TIER1_TASKS + TIER2_TASKS + RETENTION_TASKS
+
+TASK_DEFAULT_LIMITS: dict[str, int] = {
+    "refcoco_m": 250,
+    "countbench": 250,
+    "coco_det": 150,  # 150 images -> 300 queries (150 present + 150 absent distractor)
+    "ocrbench": 250,
+    "cvbench": 300,  # 150 2D + 150 3D
+    "behavior_ground": 150,
+    "behavior_vqa": 150,
+    "mmmu": 240,  # 8 per subject across 30 subjects
+    "realworldqa": 250,
+    "mmlu_pro": 280,  # 20 per category across 14 categories
+    "ifeval": 200,
+    "fresh_docs": 200,
+}
+
+TASK_MAX_NEW_TOKENS: dict[str, int] = {
+    "refcoco_m": 64,
+    "countbench": 32,
+    "coco_det": 256,
+    "ocrbench": 64,
+    "cvbench": 32,
+    "behavior_ground": 64,
+    "behavior_vqa": 32,
+    "mmmu": 32,
+    "realworldqa": 48,
+    "mmlu_pro": 32,
+    "ifeval": 768,
+    "fresh_docs": 128,
+}
+
+_MMMU_IMAGE_TAG_RE = re.compile(r"<image\s+(\d+)>")
+
+
+@dataclass
+class EvalItem:
+    """One self-contained evaluation item ready for batched VLM or LLM generation."""
+
+    task: str
+    item_id: str
+    prompt: str
+    images: list[Image.Image]
+    target: Any
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def _prepare_rgb_image(img: Image.Image, max_side: int = DEFAULT_MAX_IMAGE_SIDE) -> Image.Image:
+    """Convert to RGB and cap the longest edge while preserving aspect ratio."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    longest = max(w, h)
+    if max_side > 0 and longest > max_side:
+        scale = float(max_side) / float(longest)
+        rgb = rgb.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.BICUBIC)
+    return rgb
+
+
+def _stratified_indices(groups: dict[str, list[int]], total: int, seed: int = DEFAULT_SAMPLING_SEED) -> list[int]:
+    """Deterministically select up to ``total`` indices evenly across named strata."""
+    rng = random.Random(seed)
+    ordered_keys = sorted(groups)
+    pools: dict[str, list[int]] = {}
+    for key in ordered_keys:
+        idxs = list(groups[key])
+        rng.shuffle(idxs)
+        pools[key] = idxs
+    selected: list[int] = []
+    while len(selected) < total:
+        progressed = False
+        for key in ordered_keys:
+            if pools[key] and len(selected) < total:
+                selected.append(pools[key].pop())
+                progressed = True
+        if not progressed:
+            break
+    return selected
+
+
+def _resolve_coco_boxes_norm1000(
+    raw_boxes: list[list[float]],
+    width: int,
+    height: int,
+    *,
+    bbox_is_xyxy: bool = True,
+) -> list[tuple[float, float, float, float]]:
+    """Convert COCO dataset boxes to normalized ``[0, 1000]`` ``(x1, y1, x2, y2)``."""
+    out: list[tuple[float, float, float, float]] = []
+    for box in raw_boxes:
+        if len(box) != 4:
+            continue
+        if bbox_is_xyxy:
+            norm = pixel_xyxy_to_norm1000(box, width=width, height=height)
+        else:
+            norm = pixel_xywh_to_norm1000(box, width=width, height=height)
+        if norm[2] > norm[0] and norm[3] > norm[1]:
+            out.append(norm)
+    return out
+
+
+def _detect_coco_xyxy(rows: list[dict[str, Any]]) -> bool:
+    """Verify whether a COCO dataset encodes ``bbox`` as ``[x1, y1, x2, y2]`` or ``[x, y, w, h]``."""
+    xyxy_votes = 0
+    xywh_votes = 0
+    for row in rows[:25]:
+        w = float(row["width"])
+        h = float(row["height"])
+        for box in row["objects"]["bbox"]:
+            if len(box) != 4:
+                continue
+            a, b, c, d = (float(v) for v in box)
+            if c <= a or d <= b:
+                xywh_votes += 1
+            elif (a + c) > (w + 2.0) or (b + d) > (h + 2.0):
+                xyxy_votes += 1
+    return xyxy_votes >= xywh_votes
+
+
+def load_refcoco_m(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load clean referring-expression grounding items from ``moondream/refcoco-m``."""
+    ds = load_dataset("moondream/refcoco-m", split="validation")
+    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    indices = list(range(len(ds)))
+    rng.shuffle(indices)
+    items: list[EvalItem] = []
+    for idx in indices:
+        if len(items) >= limit:
+            break
+        row = ds[idx]
+        samples = row.get("samples") or []
+        valid_samples = [s for s in samples if s.get("sentences") and len(s.get("bbox") or []) == 4]
+        if not valid_samples:
+            continue
+        sample = valid_samples[rng.randrange(len(valid_samples))]
+        expr = str(sample["sentences"][0]).strip()
+        if not expr:
+            continue
+        raw_img = row["image"]
+        w, h = raw_img.size
+        gt_box = pixel_xywh_to_norm1000(sample["bbox"], width=w, height=h)
+        if gt_box[2] <= gt_box[0] or gt_box[3] <= gt_box[1]:
+            continue
+        prompt = (
+            f'Locate the region described as: "{expr}". '
+            "Return ONLY the bounding box in normalized [0, 1000] integer coordinates as [x1, y1, x2, y2]."
+        )
+        items.append(
+            EvalItem(
+                task="refcoco_m",
+                item_id=f"refcoco_m_{row['image_id']}_{sample['id']}",
+                prompt=prompt,
+                images=[_prepare_rgb_image(raw_img, max_image_side)],
+                target=gt_box,
+                metadata={"expression": expr, "category": sample.get("category", "")},
+            )
+        )
+    return items
+
+
+def load_countbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load counting items from ``vikhyatk/CountBenchQA`` stratified by ground-truth count."""
+    ds = load_dataset("vikhyatk/CountBenchQA", split="test")
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx, num in enumerate(ds["number"]):
+        groups[str(int(num))].append(idx)
+    chosen = _stratified_indices(groups, total=min(limit, len(ds)))
+    items: list[EvalItem] = []
+    for idx in chosen:
+        row = ds[idx]
+        question = str(row["question"]).strip()
+        gt_count = int(row["number"])
+        items.append(
+            EvalItem(
+                task="countbench",
+                item_id=f"countbench_{idx}",
+                prompt=f"{question} Respond with ONLY the integer count.",
+                images=[_prepare_rgb_image(row["image"], max_image_side)],
+                target=gt_count,
+                metadata={"caption": row.get("text", "")},
+            )
+        )
+    return items
+
+
+def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load held-out COCO-val2017 detection items (1 present + 1 absent distractor query per image)."""
+    ds = load_dataset("detection-datasets/coco", split="val")
+    cat_names: list[str] = list(ds.features["objects"]["category"].feature.names)
+    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    indices = list(range(len(ds)))
+    rng.shuffle(indices)
+
+    probe_rows = [ds[i] for i in indices[: min(25, len(indices))]]
+    bbox_is_xyxy = _detect_coco_xyxy(probe_rows)
+
+    items: list[EvalItem] = []
+    used_images = 0
+    for idx in indices:
+        if used_images >= limit_images:
+            break
+        row = ds[idx]
+        objs = row["objects"]
+        cats = objs["category"]
+        bboxes = objs["bbox"]
+        if not cats:
+            continue
+        by_cat: dict[int, list[list[float]]] = defaultdict(list)
+        for cat_id, box in zip(cats, bboxes, strict=True):
+            by_cat[int(cat_id)].append(box)
+        eligible_present = [cid for cid, boxes in by_cat.items() if 1 <= len(boxes) <= 12]
+        if not eligible_present:
+            continue
+        present_cid = eligible_present[rng.randrange(len(eligible_present))]
+        absent_pool = [cid for cid in range(len(cat_names)) if cid not in by_cat]
+        absent_cid = absent_pool[rng.randrange(len(absent_pool))]
+
+        raw_img = row["image"]
+        w = int(row.get("width") or raw_img.size[0])
+        h = int(row.get("height") or raw_img.size[1])
+        gt_boxes = _resolve_coco_boxes_norm1000(by_cat[present_cid], width=w, height=h, bbox_is_xyxy=bbox_is_xyxy)
+        if not gt_boxes:
+            continue
+        img_rgb = _prepare_rgb_image(raw_img, max_image_side)
+        present_name = cat_names[present_cid]
+        absent_name = cat_names[absent_cid]
+        img_id = row["image_id"]
+
+        items.append(
+            EvalItem(
+                task="coco_det",
+                item_id=f"coco_{img_id}_present_{present_name}",
+                prompt=(
+                    f'Detect every "{present_name}" in the image. '
+                    "Return ONLY a JSON list of bounding boxes in normalized [0, 1000] integer coordinates: "
+                    "[[x1, y1, x2, y2], ...]. If none are present, return []."
+                ),
+                images=[img_rgb],
+                target=gt_boxes,
+                metadata={"category": present_name, "is_absent": False, "image_id": int(img_id)},
+            )
+        )
+        items.append(
+            EvalItem(
+                task="coco_det",
+                item_id=f"coco_{img_id}_absent_{absent_name}",
+                prompt=(
+                    f'Detect every "{absent_name}" in the image. '
+                    "Return ONLY a JSON list of bounding boxes in normalized [0, 1000] integer coordinates: "
+                    "[[x1, y1, x2, y2], ...]. If none are present, return []."
+                ),
+                images=[img_rgb],
+                target=[],
+                metadata={"category": absent_name, "is_absent": True, "image_id": int(img_id)},
+            )
+        )
+        used_images += 1
+    return items
+
+
+def load_ocrbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load OCRBench items stratified across ``question_type`` from ``echo840/OCRBench``."""
+    ds = load_dataset("echo840/OCRBench", split="test")
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx, qtype in enumerate(ds["question_type"]):
+        groups[str(qtype)].append(idx)
+    chosen = _stratified_indices(groups, total=min(limit, len(ds)))
+    items: list[EvalItem] = []
+    for idx in chosen:
+        row = ds[idx]
+        question = str(row["question"]).strip()
+        items.append(
+            EvalItem(
+                task="ocrbench",
+                item_id=f"ocrbench_{idx}",
+                prompt=f"{question}\nAnswer directly with only the exact text or answer.",
+                images=[_prepare_rgb_image(row["image"], max_image_side)],
+                target=[str(a) for a in row["answer"]],
+                metadata={"dataset": str(row["dataset"]), "question_type": str(row["question_type"])},
+            )
+        )
+    return items
+
+
+def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load balanced 2D and 3D spatial MCQ items from ``nyu-visionx/CV-Bench``."""
+    half = max(1, limit // 2)
+    rem = max(0, limit - half)
+    items: list[EvalItem] = []
+    for subset, sub_limit in (("2D", half), ("3D", rem)):
+        if sub_limit <= 0:
+            continue
+        ds = load_dataset("nyu-visionx/CV-Bench", subset, split="test")
+        groups: dict[str, list[int]] = defaultdict(list)
+        for idx, task_name in enumerate(ds["task"]):
+            groups[str(task_name)].append(idx)
+        chosen = _stratified_indices(groups, total=min(sub_limit, len(ds)))
+        for idx in chosen:
+            row = ds[idx]
+            prompt = (
+                f"{str(row['prompt']).strip()}\n"
+                "Respond with ONLY the letter of the correct option (e.g. A, B, C, or D)."
+            )
+            valid = "".join(chr(ord("A") + i) for i in range(max(4, len(row["choices"]))))
+            items.append(
+                EvalItem(
+                    task="cvbench",
+                    item_id=f"cvbench_{subset}_{row['idx']}",
+                    prompt=prompt,
+                    images=[_prepare_rgb_image(row["image"], max_image_side)],
+                    target=str(row["answer"]),
+                    metadata={"subset": subset, "subtask": str(row["task"]), "valid_letters": valid},
+                )
+            )
+    return items
+
+
+def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load post-Feb-2026 spatial grounding items from ``BEHAVIOR-Spatial`` (Oct 2026, MIT)."""
+    per_task_records: dict[str, list[dict[str, Any]]] = {}
+    groups: dict[str, list[int]] = {}
+    flat: list[tuple[str, dict[str, Any]]] = []
+    for task_name in BEHAVIOR_IR_TASKS:
+        json_path = hf_hub_download(
+            repo_id=BEHAVIOR_REPO_ID,
+            repo_type="dataset",
+            filename=f"ir/gt/{task_name}.json",
+        )
+        with open(json_path, encoding="utf-8") as fh:
+            records = json.load(fh)
+        valid_records: list[dict[str, Any]] = []
+        for rec in records:
+            target_key = rec.get("gt_target")
+            boxes = rec.get("bboxes_2d_seg") or rec.get("bboxes_2d") or {}
+            gt_box = boxes.get(target_key) if target_key else None
+            if gt_box is not None and len(gt_box) == 4 and rec.get("image_path"):
+                valid_records.append(rec)
+        per_task_records[task_name] = valid_records
+        groups[task_name] = list(range(len(flat), len(flat) + len(valid_records)))
+        for rec in valid_records:
+            flat.append((task_name, rec))
+
+    chosen = _stratified_indices(groups, total=min(limit, len(flat)))
+    items: list[EvalItem] = []
+    for flat_idx in chosen:
+        task_name, rec = flat[flat_idx]
+        img_rel = f"ir/{rec['image_path']}"
+        img_local = hf_hub_download(repo_id=BEHAVIOR_REPO_ID, repo_type="dataset", filename=img_rel)
+        with Image.open(img_local) as raw_img:
+            w, h = raw_img.size
+            img_rgb = _prepare_rgb_image(raw_img, max_image_side)
+        target_key = rec["gt_target"]
+        boxes = rec.get("bboxes_2d_seg") or rec.get("bboxes_2d") or {}
+        gt_box = pixel_xyxy_to_norm1000(boxes[target_key], width=w, height=h)
+        instruction = str(rec["instruction"]).strip()
+        items.append(
+            EvalItem(
+                task="behavior_ground",
+                item_id=f"behavior_ir_{rec['episode_unique_id']}",
+                prompt=(
+                    f'Task: "{instruction}". Locate the target object in the image. '
+                    "Return ONLY its bounding box in normalized [0, 1000] integer coordinates as [x1, y1, x2, y2]."
+                ),
+                images=[img_rgb],
+                target=gt_box,
+                metadata={
+                    "vla_task": task_name,
+                    "spatial_relation": str(rec.get("spatial_relation", "")),
+                    "gt_target": str(target_key),
+                },
+            )
+        )
+    return items
+
+
+def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load post-Feb-2026 single-frame spatial VQA items from ``BEHAVIOR-Spatial`` (Oct 2026, MIT)."""
+    q_path = hf_hub_download(
+        repo_id=BEHAVIOR_REPO_ID,
+        repo_type="dataset",
+        filename="vqa/general/single_frame/questions.json",
+    )
+    with open(q_path, encoding="utf-8") as fh:
+        records = json.load(fh)
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        qid = str(rec.get("question_id", f"q_{idx}"))
+        prefix = qid.split("_")[0]
+        groups[prefix].append(idx)
+    chosen = _stratified_indices(groups, total=min(limit, len(records)))
+    items: list[EvalItem] = []
+    for idx in chosen:
+        rec = records[idx]
+        use_ann = bool(rec.get("use_annotated_image")) and bool(rec.get("image_path_2d"))
+        rel_sub = rec["image_path_2d"] if use_ann else rec["image_path"]
+        img_local = hf_hub_download(
+            repo_id=BEHAVIOR_REPO_ID,
+            repo_type="dataset",
+            filename=f"vqa/general/single_frame/{rel_sub}",
+        )
+        with Image.open(img_local) as raw_img:
+            img_rgb = _prepare_rgb_image(raw_img, max_image_side)
+        opts = rec["options"]
+        ordered_letters = sorted(opts.keys())
+        opt_lines = "\n".join(f"({letter}) {opts[letter]}" for letter in ordered_letters)
+        prompt = (
+            f"{str(rec['question']).strip()}\n{opt_lines}\n"
+            "Respond with ONLY the letter of the correct option."
+        )
+        items.append(
+            EvalItem(
+                task="behavior_vqa",
+                item_id=str(rec["question_id"]),
+                prompt=prompt,
+                images=[img_rgb],
+                target=str(rec["gt_answer"]),
+                metadata={"valid_letters": "".join(ordered_letters)},
+            )
+        )
+    return items
+
+
+def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load stratified multiple-choice MMMU validation items across all 30 subjects."""
+    per_subject = max(1, (limit + len(MMMU_SUBJECTS) - 1) // len(MMMU_SUBJECTS))
+    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    items: list[EvalItem] = []
+    for subject in MMMU_SUBJECTS:
+        if len(items) >= limit:
+            break
+        ds = load_dataset("MMMU/MMMU", subject, split="validation")
+        mcq_indices = [i for i in range(len(ds)) if ds[i].get("question_type") == "multiple-choice"]
+        rng.shuffle(mcq_indices)
+        for idx in mcq_indices[:per_subject]:
+            if len(items) >= limit:
+                break
+            row = ds[idx]
+            raw_opts = row["options"]
+            options = ast.literal_eval(raw_opts) if isinstance(raw_opts, str) else list(raw_opts)
+            if not options:
+                continue
+            question_text = str(row["question"]).strip()
+            seen_slots: list[int] = []
+            for match in _MMMU_IMAGE_TAG_RE.finditer(question_text):
+                slot = int(match.group(1))
+                if slot not in seen_slots:
+                    seen_slots.append(slot)
+            if not seen_slots:
+                seen_slots = [i for i in range(1, 8) if row.get(f"image_{i}") is not None]
+            images: list[Image.Image] = []
+            for slot in seen_slots:
+                img = row.get(f"image_{slot}")
+                if img is not None:
+                    images.append(_prepare_rgb_image(img, max_image_side))
+            if not images:
+                continue
+            letters = [chr(ord("A") + i) for i in range(len(options))]
+            opt_lines = "\n".join(f"({letter}) {opt}" for letter, opt in zip(letters, options, strict=True))
+            prompt = (
+                f"{question_text}\n{opt_lines}\n"
+                "Respond with ONLY the letter of the correct option."
+            )
+            items.append(
+                EvalItem(
+                    task="mmmu",
+                    item_id=str(row["id"]),
+                    prompt=prompt,
+                    images=images,
+                    target=str(row["answer"]),
+                    metadata={"subject": subject, "valid_letters": "".join(letters)},
+                )
+            )
+    return items
+
+
+def load_realworldqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+    """Load deterministic RealWorldQA items from ``xai-org/RealworldQA``."""
+    ds = load_dataset("xai-org/RealworldQA", split="test")
+    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    indices = list(range(len(ds)))
+    rng.shuffle(indices)
+    items: list[EvalItem] = []
+    for idx in indices[: min(limit, len(ds))]:
+        row = ds[idx]
+        question = str(row["question"]).strip()
+        items.append(
+            EvalItem(
+                task="realworldqa",
+                item_id=f"realworldqa_{idx}",
+                prompt=question,
+                images=[_prepare_rgb_image(row["image"], max_image_side)],
+                target=str(row["answer"]),
+                metadata={"question": question},
+            )
+        )
+    return items
+
+
+def load_mmlu_pro(limit: int) -> list[EvalItem]:
+    """Load pure-text 10-way MMLU-Pro items stratified across all 14 categories."""
+    ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx, cat in enumerate(ds["category"]):
+        groups[str(cat)].append(idx)
+    chosen = _stratified_indices(groups, total=min(limit, len(ds)))
+    items: list[EvalItem] = []
+    for idx in chosen:
+        row = ds[idx]
+        options = list(row["options"])
+        letters = [chr(ord("A") + i) for i in range(len(options))]
+        opt_lines = "\n".join(f"({letter}) {opt}" for letter, opt in zip(letters, options, strict=True))
+        prompt = (
+            f"{str(row['question']).strip()}\n{opt_lines}\n"
+            "Respond with ONLY the letter of the correct option."
+        )
+        items.append(
+            EvalItem(
+                task="mmlu_pro",
+                item_id=f"mmlu_pro_{row['question_id']}",
+                prompt=prompt,
+                images=[],
+                target=str(row["answer"]),
+                metadata={"category": str(row["category"]), "valid_letters": "".join(letters)},
+            )
+        )
+    return items
+
+
+def load_ifeval(limit: int) -> list[EvalItem]:
+    """Load pure-text verifiable instruction-following items from ``google/IFEval``."""
+    ds = load_dataset("google/IFEval", split="train")
+    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    indices = list(range(len(ds)))
+    rng.shuffle(indices)
+    items: list[EvalItem] = []
+    for idx in indices[: min(limit, len(ds))]:
+        row = ds[idx]
+        items.append(
+            EvalItem(
+                task="ifeval",
+                item_id=f"ifeval_{row['key']}",
+                prompt=str(row["prompt"]).strip(),
+                images=[],
+                target={
+                    "instruction_id_list": list(row["instruction_id_list"]),
+                    "kwargs": list(row["kwargs"]),
+                },
+                metadata={"key": int(row["key"])},
+            )
+        )
+    return items
+
+
+def load_fresh_docs(
+    dataset_source: str,
+    limit: int,
+    *,
+    split: str = "test",
+    max_image_side: int = DEFAULT_MAX_IMAGE_SIDE,
+) -> list[EvalItem]:
+    """Load a custom post-Feb-2026 Tier-2 fresh dataset (HF Hub ID or local Parquet)."""
+    if dataset_source.endswith(".parquet"):
+        ds = load_dataset("parquet", data_files=dataset_source, split="train")
+    else:
+        ds = load_dataset(dataset_source, split=split)
+    items: list[EvalItem] = []
+    for idx in range(min(limit, len(ds))):
+        row = ds[idx]
+        imgs: list[Image.Image] = []
+        if row.get("images"):
+            imgs = [_prepare_rgb_image(im, max_image_side) for im in row["images"]]
+        elif row.get("image") is not None:
+            imgs = [_prepare_rgb_image(row["image"], max_image_side)]
+        answers = row.get("answers")
+        if answers is None:
+            answers = [str(row["answer"])]
+        items.append(
+            EvalItem(
+                task="fresh_docs",
+                item_id=str(row.get("id", f"fresh_{idx}")),
+                prompt=str(row["question"]).strip(),
+                images=imgs,
+                target=answers,
+                metadata={"task_type": str(row.get("task_type", "anls"))},
+            )
+        )
+    return items
+
+
+def load_task_items(
+    task: str,
+    *,
+    max_samples: int | None = None,
+    max_image_side: int = DEFAULT_MAX_IMAGE_SIDE,
+    fresh_dataset: str | None = None,
+) -> list[EvalItem]:
+    """Dispatch one named benchmark task to its deterministic loader."""
+    limit = max_samples if max_samples is not None else TASK_DEFAULT_LIMITS[task]
+    if task == "refcoco_m":
+        return load_refcoco_m(limit, max_image_side=max_image_side)
+    if task == "countbench":
+        return load_countbench(limit, max_image_side=max_image_side)
+    if task == "coco_det":
+        return load_coco_det(limit, max_image_side=max_image_side)
+    if task == "ocrbench":
+        return load_ocrbench(limit, max_image_side=max_image_side)
+    if task == "cvbench":
+        return load_cvbench(limit, max_image_side=max_image_side)
+    if task == "behavior_ground":
+        return load_behavior_ground(limit, max_image_side=max_image_side)
+    if task == "behavior_vqa":
+        return load_behavior_vqa(limit, max_image_side=max_image_side)
+    if task == "mmmu":
+        return load_mmmu(limit, max_image_side=max_image_side)
+    if task == "realworldqa":
+        return load_realworldqa(limit, max_image_side=max_image_side)
+    if task == "mmlu_pro":
+        return load_mmlu_pro(limit)
+    if task == "ifeval":
+        return load_ifeval(limit)
+    if task == "fresh_docs":
+        if not fresh_dataset:
+            raise ValueError("Task 'fresh_docs' requires --fresh_dataset to be specified.")
+        return load_fresh_docs(fresh_dataset, limit, max_image_side=max_image_side)
+    raise ValueError(f"Unknown evaluation task: {task!r}. Valid tasks: {', '.join(ALL_BUILTIN_TASKS)}, fresh_docs")
