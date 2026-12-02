@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import random
 import re
@@ -120,9 +121,39 @@ class EvalItem:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def _prepare_rgb_image(img: Image.Image, max_side: int = DEFAULT_MAX_IMAGE_SIDE) -> Image.Image:
-    """Convert to RGB and cap the longest edge while preserving aspect ratio."""
-    rgb = img.convert("RGB")
+def has_image_payload(img: Any) -> bool:
+    """Return True if ``img`` holds a decodable PIL image, bytes, or non-empty Parquet image struct."""
+    if img is None:
+        return False
+    if isinstance(img, Image.Image):
+        return True
+    if isinstance(img, dict):
+        return img.get("bytes") is not None or bool(img.get("path"))
+    return isinstance(img, (bytes, bytearray)) and len(img) > 0
+
+
+def decode_pil_image(img: Any) -> Image.Image:
+    """Decode a PIL image or raw Parquet ``{'bytes': ..., 'path': ...}`` struct into an RGB PIL image."""
+    if isinstance(img, Image.Image):
+        return img.convert("RGB")
+    if isinstance(img, dict):
+        raw_bytes = img.get("bytes")
+        if raw_bytes is not None:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                return opened.convert("RGB")
+        raw_path = img.get("path")
+        if raw_path:
+            with Image.open(raw_path) as opened:
+                return opened.convert("RGB")
+    if isinstance(img, (bytes, bytearray)):
+        with Image.open(io.BytesIO(img)) as opened:
+            return opened.convert("RGB")
+    raise TypeError(f"Unsupported image payload in benchmark loader: {type(img).__name__}")
+
+
+def _prepare_rgb_image(img: Any, max_side: int = DEFAULT_MAX_IMAGE_SIDE) -> Image.Image:
+    """Decode to RGB and cap the longest edge while preserving aspect ratio."""
+    rgb = decode_pil_image(img)
     w, h = rgb.size
     longest = max(w, h)
     if max_side > 0 and longest > max_side:
@@ -210,7 +241,7 @@ def load_refcoco_m(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> 
         expr = str(sample["sentences"][0]).strip()
         if not expr:
             continue
-        raw_img = row["image"]
+        raw_img = decode_pil_image(row["image"])
         w, h = raw_img.size
         gt_box = pixel_xywh_to_norm1000(sample["bbox"], width=w, height=h)
         if gt_box[2] <= gt_box[0] or gt_box[3] <= gt_box[1]:
@@ -378,7 +409,7 @@ def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
         absent_pool = [cid for cid in range(len(cat_names)) if cid not in by_cat]
         absent_cid = absent_pool[rng.randrange(len(absent_pool))]
 
-        raw_img = row["image"]
+        raw_img = decode_pil_image(row["image"])
         w = int(row.get("width") or raw_img.size[0])
         h = int(row.get("height") or raw_img.size[1])
         gt_boxes = _resolve_coco_boxes_norm1000(by_cat[present_cid], width=w, height=h, bbox_is_xyxy=bbox_is_xyxy)
@@ -613,11 +644,11 @@ def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[
                 if slot not in seen_slots:
                     seen_slots.append(slot)
             if not seen_slots:
-                seen_slots = [i for i in range(1, 8) if row.get(f"image_{i}") is not None]
+                seen_slots = [i for i in range(1, 8) if has_image_payload(row.get(f"image_{i}"))]
             images: list[Image.Image] = []
             for slot in seen_slots:
                 img = row.get(f"image_{slot}")
-                if img is not None:
+                if has_image_payload(img):
                     images.append(_prepare_rgb_image(img, max_image_side))
             if not images:
                 continue
@@ -735,8 +766,8 @@ def load_fresh_docs(
         row = ds[idx]
         imgs: list[Image.Image] = []
         if row.get("images"):
-            imgs = [_prepare_rgb_image(im, max_image_side) for im in row["images"]]
-        elif row.get("image") is not None:
+            imgs = [_prepare_rgb_image(im, max_image_side) for im in row["images"] if has_image_payload(im)]
+        elif has_image_payload(row.get("image")):
             imgs = [_prepare_rgb_image(row["image"], max_image_side)]
         answers = row.get("answers")
         if answers is None:

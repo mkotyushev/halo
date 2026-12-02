@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
+
 import numpy as np
 import pytest
 from datasets import Dataset
 from PIL import Image
 
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from scripts.eval.vision_benchmarks import decode_pil_image, has_image_payload
 from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
@@ -236,6 +239,17 @@ def test_halo_vlm_dataset_schema_supports_mixed_image_and_text_rows():
     conv_txt, imgs_1 = build_vlm_history(ds[1]["messages"], ds[1]["images"])
     assert imgs_1 == []
     assert conv_txt[-1]["role"] == "assistant"
+
+
+def test_decode_pil_image_handles_raw_parquet_image_structs():
+    buf = io.BytesIO()
+    Image.new("RGBA", (32, 24), color=(10, 20, 30, 255)).save(buf, format="PNG")
+    assert not has_image_payload(None)
+    assert not has_image_payload({"bytes": None, "path": None})
+    assert has_image_payload({"bytes": buf.getvalue(), "path": None})
+    decoded = decode_pil_image({"bytes": buf.getvalue(), "path": None})
+    assert decoded.mode == "RGB"
+    assert decoded.size == (32, 24)
 
 
 if __name__ == "__main__":
