@@ -116,3 +116,5 @@ keys/
 /trajectories/
 # Local brainstorming notes (kept off submission branches)
 /ideas/
+# Local machine-specific agent config (hosts, paths, local integrations; never committed)
+AGENTS_LOCAL.md

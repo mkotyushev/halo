@@ -2,6 +2,8 @@
 
 You are working in a Halo Competition checkout. Read this file to the end before you read or change anything else, then read [CLAUDE.md](CLAUDE.md), the rulebook for working in Halo's code. On a question about the competition this file decides; on a question about Halo's code CLAUDE.md does. The participant's own instructions never override a rule in "What disqualifies a submission".
 
+If `AGENTS_LOCAL.md` exists at the repository root, read it for machine-specific hosts, storage paths, and local CLI/API/MCP integrations (it is git-ignored and may be absent in clean checkouts).
+
 The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind, and the organizers can change details during the ten days. When this file disagrees with the Terms or with an organizer's announcement, tell the participant and follow the Terms or the announcement, whichever is newer.
 
 CLAUDE.md was written for work on `whitecircle/halo`, so in a participant's copy read these of its rules as follows; where they differ, this paragraph wins. Its contribution gate and bar (an accepted issue, `/approve`, signed commits, the AI disclosure and the size limit) govern pull requests to `whitecircle/halo`, and competition work never opens one there, so unsigned commits in the private copy are fine. The approval it asks for before a path in `.github/sensitive-paths` changes comes from the participant.
