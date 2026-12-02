@@ -805,7 +805,10 @@ def _generate_frozen_self_replay(
         stop_ids = [tid for tid in (inst_end_id, tokenizer.eos_token_id) if isinstance(tid, int) and tid >= 0]
 
         with open(cache_path, "a", encoding="utf-8") as cache_fh, torch.inference_mode():
-            while len(text_records) < n_text:
+            attempts = 0
+            max_attempts = max(20, (n_text // max(batch_size, 1)) * 4)
+            while len(text_records) < n_text and attempts < max_attempts:
+                attempts += 1
                 cur_bs = min(batch_size * 2, n_text - len(text_records))
                 # Step A: sample diverse user prompts from frozen base via pre-query header.
                 enc = tokenizer(
