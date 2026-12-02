@@ -108,6 +108,20 @@ TASK_MAX_NEW_TOKENS: dict[str, int] = {
 }
 
 _MMMU_IMAGE_TAG_RE = re.compile(r"<image\s+(\d+)>")
+_INLINE_OPT_RE = re.compile(r"(?:^|,\s*)([A-J])\s*:\s*(.+?)(?=,\s*[A-J]\s*:|$)")
+
+
+def parse_mcq_options(raw_opts: Any) -> dict[str, str]:
+    """Parse MCQ options from a dict, list, or inline ``'A: ..., B: ...'`` string."""
+    if isinstance(raw_opts, dict):
+        return {str(k).strip().upper(): str(v).strip() for k, v in raw_opts.items()}
+    if isinstance(raw_opts, list):
+        return {chr(ord("A") + i): str(v).strip() for i, v in enumerate(raw_opts)}
+    if isinstance(raw_opts, str):
+        matches = _INLINE_OPT_RE.findall(raw_opts.strip())
+        if matches:
+            return {letter.upper(): text.strip() for letter, text in matches}
+    raise ValueError(f"Unsupported MCQ options payload: {raw_opts!r}")
 
 
 @dataclass
@@ -616,7 +630,7 @@ def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) 
         img_local = snap_imgs / "vqa" / "general" / "single_frame" / rel_sub
         with Image.open(img_local) as raw_img:
             img_rgb = _prepare_rgb_image(raw_img, max_image_side)
-        opts = rec["options"]
+        opts = parse_mcq_options(rec["options"])
         ordered_letters = sorted(opts.keys())
         opt_lines = "\n".join(f"({letter}) {opts[letter]}" for letter in ordered_letters)
         prompt = (

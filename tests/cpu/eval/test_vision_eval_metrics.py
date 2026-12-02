@@ -10,7 +10,7 @@ from datasets import Dataset
 from PIL import Image
 
 from halo.data.pipeline.vlm_rows import build_vlm_history
-from scripts.eval.vision_benchmarks import decode_pil_image, has_image_payload
+from scripts.eval.vision_benchmarks import decode_pil_image, has_image_payload, parse_mcq_options
 from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
@@ -250,6 +250,13 @@ def test_decode_pil_image_handles_raw_parquet_image_structs():
     decoded = decode_pil_image({"bytes": buf.getvalue(), "path": None})
     assert decoded.mode == "RGB"
     assert decoded.size == (32, 24)
+    assert parse_mcq_options({"A": "3x1", "B": "3x2"}) == {"A": "3x1", "B": "3x2"}
+    assert parse_mcq_options("A: left, B: back, C: right, D: below") == {
+        "A": "left",
+        "B": "back",
+        "C": "right",
+        "D": "below",
+    }
 
 
 if __name__ == "__main__":
