@@ -269,6 +269,9 @@ def _synthesize_referring_expression(
         "Do NOT mention the red box, rectangle, border, or highlight. Return ONLY the referring phrase."
     )
     try:
+        extra_kwargs: dict[str, Any] = {}
+        if "qwen" in model_name.lower():
+            extra_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         resp = client.chat.completions.create(
             model=model_name,
             messages=[
@@ -281,7 +284,8 @@ def _synthesize_referring_expression(
                 }
             ],
             temperature=0.3,
-            max_tokens=48,
+            max_tokens=64,
+            **extra_kwargs,
         )
         text = (resp.choices[0].message.content or "").strip().strip('"').strip("'").strip(".")
     except Exception as exc:
