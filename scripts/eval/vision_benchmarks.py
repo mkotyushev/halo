@@ -9,10 +9,11 @@ import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from datasets import load_dataset
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, snapshot_download
 from PIL import Image
 
 from scripts.eval.vision_metrics import pixel_xywh_to_norm1000, pixel_xyxy_to_norm1000
@@ -511,15 +512,19 @@ def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> li
 
 def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
     """Load post-Feb-2026 spatial grounding items from ``BEHAVIOR-Spatial`` (Oct 2026, MIT)."""
-    per_task_records: dict[str, list[dict[str, Any]]] = {}
+    gt_patterns = [f"ir/gt/{task_name}.json" for task_name in BEHAVIOR_IR_TASKS]
+    snap_gt = Path(
+        snapshot_download(
+            repo_id=BEHAVIOR_REPO_ID,
+            repo_type="dataset",
+            allow_patterns=gt_patterns,
+            max_workers=16,
+        )
+    )
     groups: dict[str, list[int]] = {}
     flat: list[tuple[str, dict[str, Any]]] = []
     for task_name in BEHAVIOR_IR_TASKS:
-        json_path = hf_hub_download(
-            repo_id=BEHAVIOR_REPO_ID,
-            repo_type="dataset",
-            filename=f"ir/gt/{task_name}.json",
-        )
+        json_path = snap_gt / "ir" / "gt" / f"{task_name}.json"
         with open(json_path, encoding="utf-8") as fh:
             records = json.load(fh)
         valid_records: list[dict[str, Any]] = []
@@ -529,17 +534,24 @@ def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
             gt_box = boxes.get(target_key) if target_key else None
             if gt_box is not None and len(gt_box) == 4 and rec.get("image_path"):
                 valid_records.append(rec)
-        per_task_records[task_name] = valid_records
         groups[task_name] = list(range(len(flat), len(flat) + len(valid_records)))
         for rec in valid_records:
             flat.append((task_name, rec))
 
     chosen = _stratified_indices(groups, total=min(limit, len(flat)))
+    needed_imgs = sorted({f"ir/{flat[flat_idx][1]['image_path']}" for flat_idx in chosen})
+    snap_imgs = Path(
+        snapshot_download(
+            repo_id=BEHAVIOR_REPO_ID,
+            repo_type="dataset",
+            allow_patterns=needed_imgs,
+            max_workers=16,
+        )
+    )
     items: list[EvalItem] = []
     for flat_idx in chosen:
         task_name, rec = flat[flat_idx]
-        img_rel = f"ir/{rec['image_path']}"
-        img_local = hf_hub_download(repo_id=BEHAVIOR_REPO_ID, repo_type="dataset", filename=img_rel)
+        img_local = snap_imgs / "ir" / rec["image_path"]
         with Image.open(img_local) as raw_img:
             w, h = raw_img.size
             img_rgb = _prepare_rgb_image(raw_img, max_image_side)
@@ -582,16 +594,26 @@ def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) 
         prefix = qid.split("_")[0]
         groups[prefix].append(idx)
     chosen = _stratified_indices(groups, total=min(limit, len(records)))
+    needed_imgs: set[str] = set()
+    for idx in chosen:
+        rec = records[idx]
+        use_ann = bool(rec.get("use_annotated_image")) and bool(rec.get("image_path_2d"))
+        rel_sub = rec["image_path_2d"] if use_ann else rec["image_path"]
+        needed_imgs.add(f"vqa/general/single_frame/{rel_sub}")
+    snap_imgs = Path(
+        snapshot_download(
+            repo_id=BEHAVIOR_REPO_ID,
+            repo_type="dataset",
+            allow_patterns=sorted(needed_imgs),
+            max_workers=16,
+        )
+    )
     items: list[EvalItem] = []
     for idx in chosen:
         rec = records[idx]
         use_ann = bool(rec.get("use_annotated_image")) and bool(rec.get("image_path_2d"))
         rel_sub = rec["image_path_2d"] if use_ann else rec["image_path"]
-        img_local = hf_hub_download(
-            repo_id=BEHAVIOR_REPO_ID,
-            repo_type="dataset",
-            filename=f"vqa/general/single_frame/{rel_sub}",
-        )
+        img_local = snap_imgs / "vqa" / "general" / "single_frame" / rel_sub
         with Image.open(img_local) as raw_img:
             img_rgb = _prepare_rgb_image(raw_img, max_image_side)
         opts = rec["options"]
@@ -617,16 +639,23 @@ def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) 
 def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
     """Load stratified multiple-choice MMMU validation items across all 30 subjects."""
     per_subject = max(1, (limit + len(MMMU_SUBJECTS) - 1) // len(MMMU_SUBJECTS))
+    snap_dir = Path(
+        snapshot_download(
+            repo_id="MMMU/MMMU",
+            repo_type="dataset",
+            allow_patterns=[f"{subject}/validation-*.parquet" for subject in MMMU_SUBJECTS],
+            max_workers=16,
+        )
+    )
     rng = random.Random(DEFAULT_SAMPLING_SEED)
     items: list[EvalItem] = []
     for subject in MMMU_SUBJECTS:
         if len(items) >= limit:
             break
-        ds = load_dataset(
-            "MMMU/MMMU",
-            data_files={"validation": f"{subject}/validation-*.parquet"},
-            split="validation",
-        )
+        parquet_files = sorted(str(p) for p in (snap_dir / subject).glob("validation-*.parquet"))
+        if not parquet_files:
+            continue
+        ds = load_dataset("parquet", data_files=parquet_files, split="train")
         mcq_indices = [i for i in range(len(ds)) if ds[i].get("question_type") == "multiple-choice"]
         rng.shuffle(mcq_indices)
         for idx in mcq_indices[:per_subject]:
