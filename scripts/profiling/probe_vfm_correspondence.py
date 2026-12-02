@@ -205,12 +205,13 @@ def _extract_pixtral_features(
             pixel_values = proc["pixel_values"].to(device=device, dtype=dtype)
             image_sizes = proc["image_sizes"].to(device=device)
             vis_out = vision_tower(pixel_values=pixel_values, image_sizes=image_sizes, return_dict=True)
-            hidden = vis_out.last_hidden_state  # [1, sum(h_i*w_i), D_v] or [B, L, D_v]
-            proj_out = projector(hidden, image_sizes=image_sizes)
+            hidden = vis_out.last_hidden_state  # [1, sum(h_i*w_i), D_v]
+            hidden_flat = hidden.squeeze(0) if hidden.ndim == 3 and hidden.shape[0] == 1 else hidden.reshape(-1, hidden.shape[-1])
+            proj_out = projector(hidden_flat, image_sizes=image_sizes)
 
             h_tok = int(image_sizes[0, 0].item()) // patch_size
             w_tok = int(image_sizes[0, 1].item()) // patch_size
-            pre_grid = hidden.reshape(len(batch), h_tok, w_tok, -1).to(device="cpu", dtype=torch.float32)
+            pre_grid = hidden_flat.reshape(len(batch), h_tok, w_tok, -1).to(device="cpu", dtype=torch.float32)
             post_grid = proj_out.reshape(len(batch), h_tok // 2, w_tok // 2, -1).to(
                 device="cpu", dtype=torch.float32
             )
