@@ -271,9 +271,15 @@ def _generate_batch(
     has_images = any(bool(item.images) for item in batch)
     if has_images:
         nested_images = [item.images for item in batch]
-        inputs = processor(text=rendered_texts, images=nested_images, padding=True, return_tensors="pt")
+        inputs = processor(
+            text=rendered_texts,
+            images=nested_images,
+            padding=True,
+            add_special_tokens=False,
+            return_tensors="pt",
+        )
     else:
-        inputs = tokenizer(rendered_texts, padding=True, return_tensors="pt")
+        inputs = tokenizer(rendered_texts, padding=True, add_special_tokens=False, return_tensors="pt")
 
     device = next(model.parameters()).device
     model_dtype = next(model.parameters()).dtype

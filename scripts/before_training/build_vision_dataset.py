@@ -798,7 +798,9 @@ def _generate_frozen_self_replay(
             while len(text_records) < n_text:
                 cur_bs = min(batch_size * 2, n_text - len(text_records))
                 # Step A: sample diverse user prompts from frozen base via pre-query header.
-                enc = tokenizer([pre_query_prefix] * cur_bs, padding=True, return_tensors="pt").to(device)
+                enc = tokenizer(
+                    [pre_query_prefix] * cur_bs, padding=True, add_special_tokens=False, return_tensors="pt"
+                ).to(device)
                 gen_q = model.generate(
                     **enc,
                     max_new_tokens=96,
@@ -825,7 +827,9 @@ def _generate_frozen_self_replay(
                     )
                     for q in clean_qs
                 ]
-                enc_a = tokenizer(ans_prompts, padding=True, return_tensors="pt").to(device)
+                enc_a = tokenizer(
+                    ans_prompts, padding=True, add_special_tokens=False, return_tensors="pt"
+                ).to(device)
                 gen_a = model.generate(
                     **enc_a,
                     max_new_tokens=384,
@@ -869,7 +873,13 @@ def _generate_frozen_self_replay(
                     for _, _, q in chunk
                 ]
                 nested_imgs = [[img] for _, img, _ in chunk]
-                inputs = processor(text=rendered_texts, images=nested_imgs, padding=True, return_tensors="pt")
+                inputs = processor(
+                    text=rendered_texts,
+                    images=nested_imgs,
+                    padding=True,
+                    add_special_tokens=False,
+                    return_tensors="pt",
+                )
                 moved = {
                     k: (v.to(device=device, dtype=model_dtype) if v.is_floating_point() else v.to(device=device))
                     if isinstance(v, torch.Tensor)
