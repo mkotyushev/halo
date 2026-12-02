@@ -227,6 +227,9 @@ def load_eval_model(
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is not None and hasattr(image_processor, "do_pad") and image_processor.do_pad is None:
+        image_processor.do_pad = True
     return model, processor
 
 
