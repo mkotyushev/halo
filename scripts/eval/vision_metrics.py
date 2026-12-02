@@ -548,7 +548,7 @@ def check_ifeval_instruction(response: str, instruction_id: str, kwargs: dict[st
         letter = str(params["letter"]).lower()
         actual = text.lower().count(letter)
         return _compare_relation(actual, int(params["let_frequency"]), params.get("let_relation"))
-    if instruction_id == "change_case:english_uppercase":
+    if instruction_id in ("change_case:english_capital", "change_case:english_uppercase"):
         return bool(text) and text == text.upper() and any(ch.isalpha() for ch in text)
     if instruction_id == "change_case:english_lowercase":
         return bool(text) and text == text.lower() and any(ch.isalpha() for ch in text)

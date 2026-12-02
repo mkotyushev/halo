@@ -155,6 +155,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Explicit system prompt applied to every evaluation turn to eliminate template date drift.",
     )
     parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Reuse completed seed_<seed>/<task>.jsonl prediction files already in --output_dir (default: %(default)s).",
+    )
+    parser.add_argument(
         "--output_dir",
         type=str,
         required=True,
@@ -601,27 +607,35 @@ def main(argv: list[str] | None = None) -> None:
 
         for task in tasks:
             items = task_items[task]
-            is_text_only = all(not item.images for item in items)
-            bs = max(1, args.text_batch_size if is_text_only else args.batch_size)
-            max_new = TASK_MAX_NEW_TOKENS.get(task, 128)
-            preds: list[str] = []
+            pred_path = seed_dir / f"{task}.jsonl"
+            preds: list[str] | None = None
             t_task = time.perf_counter()
-            for start in range(0, len(items), bs):
-                batch = items[start : start + bs]
-                preds.extend(
-                    _generate_batch(
-                        model,
-                        processor,
-                        batch,
-                        system_prompt=args.system_prompt,
-                        max_new_tokens=max_new,
-                        temperature=args.temperature,
-                        top_p=args.top_p,
+            if args.resume and pred_path.is_file():
+                with open(pred_path, encoding="utf-8") as fh:
+                    saved = [json.loads(line) for line in fh if line.strip()]
+                if len(saved) == len(items) and [r.get("id") for r in saved] == [it.item_id for it in items]:
+                    preds = [str(r["prediction"]) for r in saved]
+                    logger.info("[seed=%d] %-16s reusing %d saved predictions from %s", seed, task, len(preds), pred_path)
+            if preds is None:
+                is_text_only = all(not item.images for item in items)
+                bs = max(1, args.text_batch_size if is_text_only else args.batch_size)
+                max_new = TASK_MAX_NEW_TOKENS.get(task, 128)
+                preds = []
+                for start in range(0, len(items), bs):
+                    batch = items[start : start + bs]
+                    preds.extend(
+                        _generate_batch(
+                            model,
+                            processor,
+                            batch,
+                            system_prompt=args.system_prompt,
+                            max_new_tokens=max_new,
+                            temperature=args.temperature,
+                            top_p=args.top_p,
+                        )
                     )
-                )
             summary, records = _score_task(task, items, preds)
             seed_task_metrics[task] = summary
-            pred_path = seed_dir / f"{task}.jsonl"
             with open(pred_path, "w", encoding="utf-8") as fh:
                 for rec in records:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")

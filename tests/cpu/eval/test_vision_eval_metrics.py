@@ -174,6 +174,38 @@ def test_ifeval_strict_verifiers_cover_core_constraints():
     )
     assert row_fail == {"prompt_strict": 0.0, "instruction_strict": 0.0}
 
+    # Verify all 25 official google/IFEval instruction IDs are recognized without ValueError.
+    all_25 = [
+        ("change_case:capital_word_frequency", {"capital_frequency": 1, "capital_relation": "at least"}),
+        ("change_case:english_capital", {}),
+        ("change_case:english_lowercase", {}),
+        ("combination:repeat_prompt", {"prompt_to_repeat": "hi"}),
+        ("combination:two_responses", {}),
+        ("detectable_content:number_placeholders", {"num_placeholders": 1}),
+        ("detectable_content:postscript", {"postscript_marker": "P.S."}),
+        ("detectable_format:constrained_response", {}),
+        ("detectable_format:json_format", {}),
+        ("detectable_format:multiple_sections", {"section_spliter": "Section", "num_sections": 2}),
+        ("detectable_format:number_bullet_lists", {"num_bullets": 1}),
+        ("detectable_format:number_highlighted_sections", {"num_highlights": 1}),
+        ("detectable_format:title", {}),
+        ("keywords:existence", {"keywords": ["hello"]}),
+        ("keywords:forbidden_words", {"forbidden_words": ["bad"]}),
+        ("keywords:frequency", {"keyword": "hello", "frequency": 1, "relation": "at least"}),
+        ("keywords:letter_frequency", {"letter": "a", "let_frequency": 1, "let_relation": "at least"}),
+        ("language:response_language", {"language": "en"}),
+        ("length_constraints:nth_paragraph_first_word", {"num_paragraphs": 1, "nth_paragraph": 1, "first_word": "hi"}),
+        ("length_constraints:number_paragraphs", {"num_paragraphs": 1}),
+        ("length_constraints:number_sentences", {"num_sentences": 1, "relation": "at least"}),
+        ("length_constraints:number_words", {"num_words": 1, "relation": "at least"}),
+        ("punctuation:no_comma", {}),
+        ("startend:end_checker", {"end_phrase": "bye"}),
+        ("startend:quotation", {}),
+    ]
+    for inst_id, kw in all_25:
+        assert isinstance(check_ifeval_instruction("HELLO WORLD", inst_id, kw), bool)
+    assert check_ifeval_instruction("ALL CAPS TEXT", "change_case:english_capital", {}) is True
+
 
 def test_eval_dedup_index_catches_exact_and_near_duplicate_images():
     rng = np.random.default_rng(7)
