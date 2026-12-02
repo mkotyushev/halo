@@ -19,7 +19,8 @@ from typing import Any
 
 import numpy as np
 import torch
-from datasets import Dataset, DatasetDict, load_dataset
+from datasets import Dataset, DatasetDict, Features, Value, load_dataset, load_from_disk
+from datasets import Image as HFImage
 from openai import OpenAI
 from PIL import Image, ImageDraw
 from transformers import AutoProcessor
@@ -1032,41 +1033,65 @@ def main(argv: list[str] | None = None) -> None:
     n_ref = int(round(n_perception * 0.28))
     n_count = n_perception - n_det - n_absent - n_ref
 
-    pixmo_rows = _collect_pixmo_count_rows(
-        target_n=n_count,
-        max_image_side=args.max_image_side,
-        eval_index=eval_index,
-        phash_threshold=args.phash_threshold,
-        workers=args.api_workers,
-        audit=audit,
-        rng=rng,
-    )
-    count_shortfall = max(0, n_count - len(pixmo_rows))
+    stage_dir = work_dir / f"non_replay_stage_{args.total_rows}_{args.ref_provider}_s{args.seed}"
+    stage_audit_path = stage_dir / "audit.json"
+    if stage_audit_path.is_file():
+        logger.info("Loading cached non-replay stage rows from %s", stage_dir)
+        non_replay_ds = load_from_disk(str(stage_dir / "rows"))
+        pool_ds = load_from_disk(str(stage_dir / "replay_pool"))
+        non_replay_rows = [non_replay_ds[i] for i in range(len(non_replay_ds))]
+        replay_image_pool = [(str(pool_ds[i]["sha"]), pool_ds[i]["image"]) for i in range(len(pool_ds))]
+        with open(stage_audit_path, encoding="utf-8") as fh:
+            for key, val in json.load(fh).items():
+                audit[key] = int(val)
+    else:
+        pixmo_rows = _collect_pixmo_count_rows(
+            target_n=n_count,
+            max_image_side=args.max_image_side,
+            eval_index=eval_index,
+            phash_threshold=args.phash_threshold,
+            workers=args.api_workers,
+            audit=audit,
+            rng=rng,
+        )
+        count_shortfall = max(0, n_count - len(pixmo_rows))
 
-    openimages_rows, oi_replay_pool = _collect_openimages_rows(
-        n_det=n_det,
-        n_absent=n_absent,
-        n_ref=n_ref,
-        n_count_fallback=count_shortfall,
-        max_image_side=args.max_image_side,
-        eval_index=eval_index,
-        phash_threshold=args.phash_threshold,
-        ref_provider=args.ref_provider,
-        ref_model=args.ref_model,
-        api_workers=args.api_workers,
-        ref_cache_path=work_dir / f"openimages_ref_{args.ref_provider}.jsonl",
-        audit=audit,
-        rng=rng,
-    )
+        openimages_rows, oi_replay_pool = _collect_openimages_rows(
+            n_det=n_det,
+            n_absent=n_absent,
+            n_ref=n_ref,
+            n_count_fallback=count_shortfall,
+            max_image_side=args.max_image_side,
+            eval_index=eval_index,
+            phash_threshold=args.phash_threshold,
+            ref_provider=args.ref_provider,
+            ref_model=args.ref_model,
+            api_workers=args.api_workers,
+            ref_cache_path=work_dir / f"openimages_ref_{args.ref_provider}.jsonl",
+            audit=audit,
+            rng=rng,
+        )
 
-    ocr_rows, doc_replay_pool = _collect_ocr_doc_rows(
-        n_docmatix=n_ocr_total // 2,
-        n_finevision=n_ocr_total - (n_ocr_total // 2),
-        max_image_side=args.max_image_side,
-        eval_index=eval_index,
-        phash_threshold=args.phash_threshold,
-        audit=audit,
-    )
+        ocr_rows, doc_replay_pool = _collect_ocr_doc_rows(
+            n_docmatix=n_ocr_total // 2,
+            n_finevision=n_ocr_total - (n_ocr_total // 2),
+            max_image_side=args.max_image_side,
+            eval_index=eval_index,
+            phash_threshold=args.phash_threshold,
+            audit=audit,
+        )
+
+        non_replay_rows = pixmo_rows + openimages_rows + ocr_rows
+        replay_image_pool = oi_replay_pool + doc_replay_pool
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        Dataset.from_list(non_replay_rows, features=HALO_VLM_FEATURES).save_to_disk(str(stage_dir / "rows"))
+        pool_features = Features({"sha": Value("string"), "image": HFImage()})
+        Dataset.from_list(
+            [{"sha": sha, "image": img} for sha, img in replay_image_pool], features=pool_features
+        ).save_to_disk(str(stage_dir / "replay_pool"))
+        with open(stage_audit_path, "w", encoding="utf-8") as fh:
+            json.dump(dict(audit), fh, indent=2)
+        logger.info("Cached %d non-replay rows and %d replay pool images to %s", len(non_replay_rows), len(replay_image_pool), stage_dir)
 
     replay_rows: list[dict[str, Any]] = []
     if args.skip_self_replay_generation:
@@ -1085,7 +1110,7 @@ def main(argv: list[str] | None = None) -> None:
             processor,
             n_text=n_replay_total // 2,
             n_vqa=n_replay_total - (n_replay_total // 2),
-            image_pool=oi_replay_pool + doc_replay_pool,
+            image_pool=replay_image_pool,
             batch_size=args.replay_batch_size,
             cache_path=work_dir / "frozen_self_replay_cache.jsonl",
             rng=rng,
@@ -1094,7 +1119,7 @@ def main(argv: list[str] | None = None) -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    all_rows = pixmo_rows + openimages_rows + ocr_rows + replay_rows
+    all_rows = non_replay_rows + replay_rows
     filtered_rows, dropped_len = _filter_by_exact_token_length(all_rows, processor, max_length=args.max_length)
     audit["dropped_over_max_length"] = dropped_len
 
