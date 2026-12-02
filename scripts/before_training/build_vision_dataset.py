@@ -149,6 +149,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Concurrent workers for GT-box referring synthesis and PixMo image downloads (default: %(default)s).",
     )
     parser.add_argument(
+        "--eval_index_only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Build and cache only eval_dedup_index.json across all evaluation datasets, then exit.",
+    )
+    parser.add_argument(
         "--skip_self_replay_generation",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1001,6 +1007,9 @@ def main(argv: list[str] | None = None) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     eval_index = build_or_load_eval_dedup_index(work_dir / "eval_dedup_index.json")
+    if args.eval_index_only:
+        print(f"Eval dedup index ready: {len(eval_index.sha256s)} unique hashes ({json.dumps(eval_index.per_task_counts)})")
+        return
     audit: dict[str, int] = defaultdict(int)
 
     # Balanced 50% natural perception / 25% OCR+docs / 25% frozen-base self-replay.
