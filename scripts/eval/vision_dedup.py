@@ -19,17 +19,17 @@ DEFAULT_TRAIN_SYSTEM_PROMPT = "You are a helpful and precise vision-language ass
 # Pinned Halo unified VLM Parquet schema compatible with sft.py, self_distill.py, and smpo.py.
 HALO_VLM_FEATURES = Features(
     {
-        "messages": Sequence(
+        "messages": [
             {
                 "role": Value("string"),
-                "content": Sequence(
+                "content": [
                     {
                         "type": Value("string"),
                         "text": Value("string"),
                     }
-                ),
+                ],
             }
-        ),
+        ],
         "images": Sequence(HFImage()),
         "answer": Value("string"),
         "solution": Value("string"),

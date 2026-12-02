@@ -85,7 +85,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         source="Frozen base VLM used for self-replay generation and exact token-length filtering",
         default="mistralai/Ministral-3-8B-Instruct-2512-BF16",
     )
-    add_dtype_arg(parser, help="Compute dtype for frozen-base self-replay generation (default: %(default)s).")
+    add_dtype_arg(parser)
     add_trust_remote_code_arg(parser, default=False)
     parser.add_argument(
         "--output_dir",

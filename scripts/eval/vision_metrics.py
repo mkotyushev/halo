@@ -43,7 +43,8 @@ _NUMBER_WORDS: dict[str, int] = {
 }
 
 _BOX_TUPLE_RE = re.compile(
-    r"[\[\(<]\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*[\]\)>]"
+    r"(?:[\[\(]|<box>)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?:[\]\)]|</box>)",
+    re.IGNORECASE,
 )
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -326,7 +327,7 @@ def extract_mcq_letter(text: str, valid_letters: str = "ABCDEFGHIJ") -> str | No
         if cand is not None:
             return cand
     patterns = (
-        r"(?:final\s+answer|answer|choice|option)\s*(?:is|:|=)\s*[\(\[\*`]*([A-Ja-j])[\)\]\*`.\b]",
+        r"(?:final\s+answer|answer|choice|option)\s*(?:is|:|=)\s*[\(\[\*`]*([A-Ja-j])(?:\)|\]|\*|`|\.|\b|$)",
         r"(?:^|\n)\s*[\(\[\*`]*([A-Ja-j])[\)\]\*`]*\s*(?:$|\n|\.)",
         r"\(([A-Ja-j])\)",
     )
