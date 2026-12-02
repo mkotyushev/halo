@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
-import hashlib
 import io
 import json
 import logging
@@ -551,19 +550,24 @@ def _collect_openimages_rows(
     return rows_det + rows_absent + rows_ref + rows_count, replay_image_pool
 
 
-def _download_pixmo_image(url: str, expected_sha256: str, timeout: float = 8.0) -> Image.Image | None:
-    """Download one PixMo image and verify its raw SHA-256."""
-    req = urllib.request.Request(url, headers={"User-Agent": "HaloCompetitionDatasetBuilder/1.0"})
+def _download_pixmo_image(url: str, timeout: float = 8.0) -> Image.Image | None:
+    """Download one PixMo image over HTTP, rejecting redirects to Flickr unavailable placeholders."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; HaloDatasetBuilder/1.0)"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = str(resp.geturl()).lower()
+            content_type = str(resp.headers.get("Content-Type", "")).lower()
+            if "unavailable" in final_url or "gif" in content_type or not content_type.startswith("image/"):
+                return None
             data = resp.read()
     except Exception:
         return None
-    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
-        return None
     try:
         with Image.open(io.BytesIO(data)) as img:
-            return img.convert("RGB")
+            rgb = img.convert("RGB")
+            if min(rgb.size) < 128:
+                return None
+            return rgb
     except Exception:
         return None
 
@@ -600,7 +604,7 @@ def _collect_pixmo_count_rows(
                     audit["dropped_exact_sha256"] += 1
                     continue
                 seen_shas.add(raw_sha)
-                futs.append((rec, pool.submit(_download_pixmo_image, str(rec["image_url"]), raw_sha)))
+                futs.append((rec, pool.submit(_download_pixmo_image, str(rec["image_url"]))))
             for rec, fut in futs:
                 if len(rows) >= target_n:
                     break
