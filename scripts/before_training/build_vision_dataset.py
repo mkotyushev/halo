@@ -20,23 +20,29 @@ from typing import Any
 
 import numpy as np
 import torch
-from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_dataset
-from datasets import Image as HFImage
+from datasets import Dataset, DatasetDict, load_dataset
 from openai import OpenAI
 from PIL import Image, ImageDraw
-from scipy.fft import dctn
 from transformers import AutoProcessor
 
 from halo.log import configure_cli_logging
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
+from scripts.before_training.vision_dedup import (
+    DEFAULT_TRAIN_SYSTEM_PROMPT,
+    HALO_VLM_FEATURES,
+    EvalDedupIndex,
+    compute_image_fingerprints,
+    hamming_min_u64,
+    make_halo_row,
+    resize_rgb_image,
+)
 from scripts.cli_arguments import add_dtype_arg, add_hub_source_args, add_trust_remote_code_arg
 from scripts.eval.vision_benchmarks import ALL_BUILTIN_TASKS, load_task_items
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TRAIN_SYSTEM_PROMPT = "You are a helpful and precise vision-language assistant."
 DEFAULT_MAX_IMAGE_SIDE = 672
 DEFAULT_PHASH_THRESHOLD = 6
 DEFAULT_TRAIN_DUP_THRESHOLD = 3
@@ -63,29 +69,6 @@ MAGPIE_SEED_TOPICS: tuple[str, ...] = (
     "Compare two historical or scientific ideas clearly and concisely.",
     "Answer a nuanced practical question about reasoning, writing, or mathematics step by step.",
     "Draft a concise structured response to an everyday analytical question.",
-)
-
-# Pinned Halo unified VLM Parquet schema compatible with sft.py, self_distill.py, and smpo.py.
-HALO_VLM_FEATURES = Features(
-    {
-        "messages": Sequence(
-            {
-                "role": Value("string"),
-                "content": Sequence(
-                    {
-                        "type": Value("string"),
-                        "text": Value("string"),
-                    }
-                ),
-            }
-        ),
-        "images": Sequence(HFImage()),
-        "answer": Value("string"),
-        "solution": Value("string"),
-        "confidence": Value("float32"),
-        "source": Value("string"),
-        "task_type": Value("string"),
-    }
 )
 
 _LEAK_WORDS_RE = re.compile(r"\b(?:red\s+box|red\s+rectangle|bounding\s+box|highlighted|outlined|red\s+border)\b", re.I)
@@ -198,94 +181,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def resize_rgb_image(img: Image.Image, max_side: int) -> Image.Image:
-    """Convert image to RGB and aspect-preserving resize so longest edge <= ``max_side``."""
-    rgb = img.convert("RGB")
-    w, h = rgb.size
-    longest = max(w, h)
-    if max_side > 0 and longest > max_side:
-        scale = float(max_side) / float(longest)
-        rgb = rgb.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.BICUBIC)
-    return rgb
-
-
-def compute_image_fingerprints(img: Image.Image) -> tuple[str, int, int]:
-    """Compute exact normalized RGB SHA-256, 64-bit dHash, and 64-bit DCT pHash using PIL/NumPy/SciPy."""
-    rgb = img.convert("RGB")
-    buf = io.BytesIO()
-    rgb.save(buf, format="PNG")
-    sha256 = hashlib.sha256(buf.getvalue()).hexdigest()
-
-    gray_d = np.asarray(rgb.convert("L").resize((9, 8), Image.Resampling.BILINEAR), dtype=np.int16)
-    diff = (gray_d[:, 1:] > gray_d[:, :-1]).reshape(-1)
-    dhash = 0
-    for bit in diff:
-        dhash = (dhash << 1) | int(bit)
-
-    gray_p = np.asarray(rgb.convert("L").resize((32, 32), Image.Resampling.BICUBIC), dtype=np.float64)
-    dct_low = dctn(gray_p, type=2, norm="ortho")[:8, :8].reshape(-1)
-    median = float(np.median(dct_low[1:]))
-    phash = 0
-    for val in dct_low:
-        phash = (phash << 1) | int(val > median)
-    return sha256, dhash, phash
-
-
-def _hamming_min(query: int, bank: np.ndarray) -> int:
-    """Compute minimum 64-bit Hamming distance from ``query`` to a NumPy uint64 array."""
-    if bank.size == 0:
-        return 64
-    xor_vals = np.bitwise_xor(bank, np.uint64(query))
-    byte_view = xor_vals.view(np.uint8).reshape(-1, 8)
-    pop_lut = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-    dists = pop_lut[byte_view].sum(axis=1)
-    return int(dists.min())
-
-
-class EvalDedupIndex:
-    """In-memory exact SHA-256 and 64-bit dHash/pHash index over all evaluation images."""
-
-    def __init__(self, sha256s: set[str], dhashes: list[int], phashes: list[int], per_task_counts: dict[str, int]):
-        self.sha256s = sha256s
-        self.dhashes = np.array(dhashes, dtype=np.uint64)
-        self.phashes = np.array(phashes, dtype=np.uint64)
-        self.per_task_counts = per_task_counts
-
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "sha256s": sorted(self.sha256s),
-            "dhashes": [int(x) for x in self.dhashes.tolist()],
-            "phashes": [int(x) for x in self.phashes.tolist()],
-            "per_task_counts": self.per_task_counts,
-        }
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-
-    @classmethod
-    def load(cls, path: Path) -> EvalDedupIndex:
-        with open(path, encoding="utf-8") as fh:
-            payload = json.load(fh)
-        return cls(
-            sha256s=set(payload["sha256s"]),
-            dhashes=payload["dhashes"],
-            phashes=payload["phashes"],
-            per_task_counts=payload["per_task_counts"],
-        )
-
-    def check_collision(
-        self, sha256: str, dhash: int, phash: int, *, threshold: int, raw_url_sha256: str | None = None
-    ) -> str | None:
-        """Return collision reason string if the candidate overlaps any eval image, else ``None``."""
-        if sha256 in self.sha256s or (raw_url_sha256 and raw_url_sha256 in self.sha256s):
-            return "exact_sha256"
-        if _hamming_min(dhash, self.dhashes) <= threshold:
-            return "dhash_collision"
-        if _hamming_min(phash, self.phashes) <= threshold:
-            return "phash_collision"
-        return None
-
-
 def build_or_load_eval_dedup_index(cache_path: Path) -> EvalDedupIndex:
     """Index every image across all Tier-1, Tier-2, and Retention eval suites plus PixMo-Count test hashes."""
     if cache_path.is_file():
@@ -324,36 +219,6 @@ def build_or_load_eval_dedup_index(cache_path: Path) -> EvalDedupIndex:
     index.save(cache_path)
     logger.info("Saved eval dedup index (%d unique hashes) to %s", len(sha256s), cache_path)
     return index
-
-
-def make_halo_row(
-    *,
-    system_prompt: str,
-    user_text: str,
-    assistant_text: str,
-    images: list[Image.Image],
-    answer: str,
-    solution: str,
-    confidence: float,
-    source: str,
-    task_type: str,
-) -> dict[str, Any]:
-    """Assemble one row conforming strictly to ``HALO_VLM_FEATURES``."""
-    user_parts: list[dict[str, Any]] = [{"type": "image", "text": None} for _ in images]
-    user_parts.append({"type": "text", "text": user_text})
-    return {
-        "messages": [
-            {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-            {"role": "user", "content": user_parts},
-            {"role": "assistant", "content": [{"type": "text", "text": assistant_text}]},
-        ],
-        "images": images,
-        "answer": str(answer),
-        "solution": str(solution),
-        "confidence": float(min(1.0, max(0.0, confidence))),
-        "source": source,
-        "task_type": task_type,
-    }
 
 
 def _pil_to_data_url(img: Image.Image) -> str:
@@ -498,7 +363,7 @@ def _collect_openimages_rows(
         if collision is not None:
             audit[f"dropped_{collision}"] += 1
             continue
-        if seen_train_dhashes and _hamming_min(dh, np.array(seen_train_dhashes, dtype=np.uint64)) <= DEFAULT_TRAIN_DUP_THRESHOLD:
+        if seen_train_dhashes and hamming_min_u64(dh, np.array(seen_train_dhashes, dtype=np.uint64)) <= DEFAULT_TRAIN_DUP_THRESHOLD:
             audit["dropped_train_near_dup"] += 1
             continue
 
@@ -617,23 +482,23 @@ def _collect_openimages_rows(
     if client is not None and to_query:
         logger.info("Synthesizing %d GT-box referring expressions via %s (%s)...", len(to_query), ref_provider, ref_model)
         ref_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(ref_cache_path, "a", encoding="utf-8") as cache_fh:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=api_workers) as pool:
-                fut_map = {
-                    pool.submit(_synthesize_referring_expression, client, ref_model, img, lbl, box): key
-                    for key, img, lbl, box in to_query
-                }
-                done = 0
-                for fut in concurrent.futures.as_completed(fut_map):
-                    key = fut_map[fut]
-                    expr = fut.result()
-                    if expr:
-                        cached_refs[key] = expr
-                        cache_fh.write(json.dumps({"key": key, "expr": expr}, ensure_ascii=False) + "\n")
-                        cache_fh.flush()
-                    done += 1
-                    if done % 100 == 0 or done == len(to_query):
-                        logger.info("Referring synthesis progress: %d/%d (valid=%d)", done, len(to_query), len(cached_refs))
+        with (
+            open(ref_cache_path, "a", encoding="utf-8") as cache_fh,
+            concurrent.futures.ThreadPoolExecutor(max_workers=api_workers) as pool,
+        ):
+            fut_map = {
+                pool.submit(_synthesize_referring_expression, client, ref_model, img, lbl, box): key
+                for key, img, lbl, box in to_query
+            }
+            for done, fut in enumerate(concurrent.futures.as_completed(fut_map), start=1):
+                key = fut_map[fut]
+                expr = fut.result()
+                if expr:
+                    cached_refs[key] = expr
+                    cache_fh.write(json.dumps({"key": key, "expr": expr}, ensure_ascii=False) + "\n")
+                    cache_fh.flush()
+                if done % 100 == 0 or done == len(to_query):
+                    logger.info("Referring synthesis progress: %d/%d (valid=%d)", done, len(to_query), len(cached_refs))
 
     rows_ref: list[dict[str, Any]] = []
     for sha, img, lbl, box in ref_candidates:
@@ -1214,10 +1079,7 @@ def main(argv: list[str] | None = None) -> None:
     rng.shuffle(filtered_rows)
     by_group: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for idx, row in enumerate(filtered_rows):
-        if row["images"]:
-            key = compute_image_fingerprints(row["images"][0])[0]
-        else:
-            key = f"text_{idx}"
+        key = compute_image_fingerprints(row["images"][0])[0] if row["images"] else f"text_{idx}"
         by_group[key].append(row)
 
     group_keys = list(by_group.keys())

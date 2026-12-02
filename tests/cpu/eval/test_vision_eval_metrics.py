@@ -7,12 +7,12 @@ import pytest
 from datasets import Dataset
 from PIL import Image
 
-from scripts.before_training.build_vision_dataset import (
+from scripts.before_training.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
     EvalDedupIndex,
-    make_halo_row,
     compute_image_fingerprints,
+    make_halo_row,
 )
 from scripts.eval.vision_metrics import (
     check_ifeval_instruction,
