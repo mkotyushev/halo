@@ -14,7 +14,11 @@ from scipy.optimize import linear_sum_assignment
 
 COORD_SCALE = 1000.0
 DEFAULT_IOU_THRESHOLD = 0.5
+TIGHT_IOU_THRESHOLD = 0.75
 DEFAULT_ANLS_THRESHOLD = 0.5
+SMALL_BOX_AREA_FRACTION = 0.01
+MEDIUM_BOX_AREA_FRACTION = 0.10
+AREA_STRATA: tuple[str, ...] = ("small", "medium", "large")
 
 _NUMBER_WORDS: dict[str, int] = {
     "zero": 0,
@@ -81,6 +85,7 @@ class DetectionMatch:
     fn: int
     mean_matched_iou: float
     matched_flags: tuple[bool, ...]
+    matched_gt_flags: tuple[bool, ...] = ()
 
 
 def _normalize_box(coords: tuple[float, float, float, float]) -> tuple[float, float, float, float] | None:
@@ -189,18 +194,90 @@ def compute_iou(
     return inter / union
 
 
+def compute_box_area_fraction(box: tuple[float, float, float, float]) -> float:
+    """Return a normalized ``[0, 1000]`` box's area as a fraction of the full image."""
+    w = max(0.0, float(box[2]) - float(box[0]))
+    h = max(0.0, float(box[3]) - float(box[1]))
+    return (w * h) / (COORD_SCALE * COORD_SCALE)
+
+
+def resolve_box_area_stratum(box: tuple[float, float, float, float]) -> str:
+    """Classify a ``[0, 1000]`` box into ``small`` (<1%), ``medium`` (1-10%), or ``large`` (>10%)."""
+    frac = compute_box_area_fraction(box)
+    if frac < SMALL_BOX_AREA_FRACTION:
+        return "small"
+    if frac <= MEDIUM_BOX_AREA_FRACTION:
+        return "medium"
+    return "large"
+
+
 def score_grounding(
     prediction: str,
     gt_box: tuple[float, float, float, float],
     *,
     iou_threshold: float = DEFAULT_IOU_THRESHOLD,
+    tight_iou_threshold: float = TIGHT_IOU_THRESHOLD,
 ) -> dict[str, float]:
     """Score single-box referring grounding using the first parsed box."""
     boxes = parse_boxes(prediction)
     if not boxes:
-        return {"iou": 0.0, "acc50": 0.0, "parsed": 0.0}
+        return {"iou": 0.0, "acc50": 0.0, "acc75": 0.0, "parsed": 0.0}
     iou = compute_iou(boxes[0], gt_box)
-    return {"iou": iou, "acc50": 1.0 if iou >= iou_threshold else 0.0, "parsed": 1.0}
+    return {
+        "iou": iou,
+        "acc50": 1.0 if iou >= iou_threshold else 0.0,
+        "acc75": 1.0 if iou >= tight_iou_threshold else 0.0,
+        "parsed": 1.0,
+    }
+
+
+def score_grounding_dataset(
+    pred_boxes_per_item: list[tuple[float, float, float, float] | None],
+    gt_boxes: list[tuple[float, float, float, float]],
+    *,
+    iou_threshold: float = DEFAULT_IOU_THRESHOLD,
+    tight_iou_threshold: float = TIGHT_IOU_THRESHOLD,
+) -> dict[str, float]:
+    """Aggregate Acc@50, Acc@75, mean IoU, parse rate, and GT box-area strata over a grounding slice."""
+    if len(pred_boxes_per_item) != len(gt_boxes):
+        raise ValueError("pred_boxes_per_item and gt_boxes must have identical lengths.")
+    ious: list[float] = []
+    acc50s: list[float] = []
+    acc75s: list[float] = []
+    parsed_flags: list[float] = []
+    by_area_50: dict[str, list[float]] = {s: [] for s in AREA_STRATA}
+    by_area_75: dict[str, list[float]] = {s: [] for s in AREA_STRATA}
+
+    for pred_box, gt_box in zip(pred_boxes_per_item, gt_boxes, strict=True):
+        if pred_box is None:
+            iou, hit50, hit75, parsed = 0.0, 0.0, 0.0, 0.0
+        else:
+            iou = compute_iou(pred_box, gt_box)
+            hit50 = 1.0 if iou >= iou_threshold else 0.0
+            hit75 = 1.0 if iou >= tight_iou_threshold else 0.0
+            parsed = 1.0
+        ious.append(iou)
+        acc50s.append(hit50)
+        acc75s.append(hit75)
+        parsed_flags.append(parsed)
+        stratum = resolve_box_area_stratum(gt_box)
+        by_area_50[stratum].append(hit50)
+        by_area_75[stratum].append(hit75)
+
+    summary: dict[str, float] = {
+        "acc50": float(np.mean(acc50s)) if acc50s else 0.0,
+        "acc75": float(np.mean(acc75s)) if acc75s else 0.0,
+        "mean_iou": float(np.mean(ious)) if ious else 0.0,
+        "parse_rate": float(np.mean(parsed_flags)) if parsed_flags else 0.0,
+        "n": float(len(gt_boxes)),
+    }
+    for stratum in AREA_STRATA:
+        vals50 = by_area_50[stratum]
+        vals75 = by_area_75[stratum]
+        summary[f"acc50_{stratum}"] = float(np.mean(vals50)) if vals50 else 0.0
+        summary[f"acc75_{stratum}"] = float(np.mean(vals75)) if vals75 else 0.0
+        summary[f"n_{stratum}"] = float(len(vals50))
+    return summary
 
 
 def match_boxes_hungarian(
@@ -214,7 +291,12 @@ def match_boxes_hungarian(
     n_gt = len(gt_boxes)
     if n_pred == 0 or n_gt == 0:
         return DetectionMatch(
-            tp=0, fp=n_pred, fn=n_gt, mean_matched_iou=0.0, matched_flags=(False,) * n_pred
+            tp=0,
+            fp=n_pred,
+            fn=n_gt,
+            mean_matched_iou=0.0,
+            matched_flags=(False,) * n_pred,
+            matched_gt_flags=(False,) * n_gt,
         )
     iou_mat = np.zeros((n_pred, n_gt), dtype=np.float64)
     for i, pbox in enumerate(pred_boxes):
@@ -222,10 +304,12 @@ def match_boxes_hungarian(
             iou_mat[i, j] = compute_iou(pbox, gbox)
     row_ind, col_ind = linear_sum_assignment(-iou_mat)
     flags = [False] * n_pred
+    gt_flags = [False] * n_gt
     matched_ious: list[float] = []
     for r, c in zip(row_ind, col_ind, strict=True):
         if iou_mat[r, c] >= iou_threshold:
             flags[r] = True
+            gt_flags[c] = True
             matched_ious.append(float(iou_mat[r, c]))
     tp = len(matched_ious)
     return DetectionMatch(
@@ -234,7 +318,181 @@ def match_boxes_hungarian(
         fn=n_gt - tp,
         mean_matched_iou=float(np.mean(matched_ious)) if matched_ious else 0.0,
         matched_flags=tuple(flags),
+        matched_gt_flags=tuple(gt_flags),
     )
+
+
+def compute_il_mcc(img_tp: int, img_fp: int, img_fn: int, img_tn: int) -> float:
+    """Compute image-level Matthews Correlation Coefficient for present/absent query gating."""
+    denom = math.sqrt(
+        float((img_tp + img_fp) * (img_tp + img_fn) * (img_tn + img_fp) * (img_tn + img_fn))
+    )
+    if denom <= 0.0:
+        return 0.0
+    return float((img_tp * img_tn) - (img_fp * img_fn)) / denom
+
+
+def _precision_recall_f1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
+    precision = float(tp) / float(max(tp + fp, 1))
+    recall = float(tp) / float(max(tp + fn, 1))
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
+    return precision, recall, f1
+
+
+def score_coco_det_dataset(
+    pred_boxes_per_query: list[list[tuple[float, float, float, float]]],
+    gt_boxes_per_query: list[list[tuple[float, float, float, float]]],
+    is_absent_per_query: list[bool],
+    *,
+    pred_scores_per_query: list[list[float] | None] | None = None,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Score multi-instance present+absent detection queries with absent FPs folded into F1/AP and SA-Co cgF1."""
+    n = len(pred_boxes_per_query)
+    if len(gt_boxes_per_query) != n or len(is_absent_per_query) != n:
+        raise ValueError("pred_boxes_per_query, gt_boxes_per_query, and is_absent_per_query must align.")
+    if pred_scores_per_query is not None and len(pred_scores_per_query) != n:
+        raise ValueError("pred_scores_per_query must match the query count when provided.")
+
+    present_tp_50 = present_fp_50 = present_fn_50 = 0
+    present_tp_75 = present_fp_75 = present_fn_75 = 0
+    overall_fp_50 = overall_fp_75 = 0
+    total_gt_present = 0
+    matched_iou_sum = 0.0
+    matched_iou_count = 0
+    duplicate_fp_count = 0
+    total_present_pred_boxes = 0
+    absent_fp_boxes = 0
+    absent_fps: list[float] = []
+    img_tp = img_fp = img_fn = img_tn = 0
+    ap_records_overall: list[tuple[float, bool]] = []
+    ap_records_present: list[tuple[float, bool]] = []
+    gt_total_by_area: dict[str, int] = dict.fromkeys(AREA_STRATA, 0)
+    gt_hit50_by_area: dict[str, int] = dict.fromkeys(AREA_STRATA, 0)
+    gt_hit75_by_area: dict[str, int] = dict.fromkeys(AREA_STRATA, 0)
+    per_query: list[dict[str, Any]] = []
+
+    for idx in range(n):
+        pred_boxes = pred_boxes_per_query[idx]
+        gt_boxes = gt_boxes_per_query[idx]
+        is_absent = bool(is_absent_per_query[idx])
+        scores = pred_scores_per_query[idx] if pred_scores_per_query is not None else None
+        has_pred = bool(pred_boxes)
+
+        if is_absent:
+            if has_pred:
+                img_fp += 1
+            else:
+                img_tn += 1
+            has_fp = 1.0 if has_pred else 0.0
+            absent_fps.append(has_fp)
+            absent_fp_boxes += len(pred_boxes)
+            overall_fp_50 += len(pred_boxes)
+            overall_fp_75 += len(pred_boxes)
+            for rank_idx in range(len(pred_boxes)):
+                sc = float(scores[rank_idx]) if (scores and rank_idx < len(scores)) else (1.0 / float(rank_idx + 1))
+                ap_records_overall.append((sc, False))
+            per_query.append(
+                {
+                    "is_absent": True,
+                    "num_pred_boxes": len(pred_boxes),
+                    "absent_fp": has_fp,
+                }
+            )
+            continue
+
+        if has_pred:
+            img_tp += 1
+        else:
+            img_fn += 1
+        m50 = match_boxes_hungarian(pred_boxes, gt_boxes, iou_threshold=DEFAULT_IOU_THRESHOLD)
+        m75 = match_boxes_hungarian(pred_boxes, gt_boxes, iou_threshold=TIGHT_IOU_THRESHOLD)
+        present_tp_50 += m50.tp
+        present_fp_50 += m50.fp
+        present_fn_50 += m50.fn
+        present_tp_75 += m75.tp
+        present_fp_75 += m75.fp
+        present_fn_75 += m75.fn
+        overall_fp_50 += m50.fp
+        overall_fp_75 += m75.fp
+        total_gt_present += len(gt_boxes)
+        matched_iou_sum += m50.mean_matched_iou * float(m50.tp)
+        matched_iou_count += m50.tp
+        total_present_pred_boxes += len(pred_boxes)
+
+        query_dup_fp = 0
+        for p_idx, is_tp in enumerate(m50.matched_flags):
+            if not is_tp and any(compute_iou(pred_boxes[p_idx], gbox) >= DEFAULT_IOU_THRESHOLD for gbox in gt_boxes):
+                query_dup_fp += 1
+        duplicate_fp_count += query_dup_fp
+
+        for gbox, hit50, hit75 in zip(gt_boxes, m50.matched_gt_flags, m75.matched_gt_flags, strict=True):
+            stratum = resolve_box_area_stratum(gbox)
+            gt_total_by_area[stratum] += 1
+            if hit50:
+                gt_hit50_by_area[stratum] += 1
+            if hit75:
+                gt_hit75_by_area[stratum] += 1
+
+        for rank_idx, is_tp in enumerate(m50.matched_flags):
+            sc = float(scores[rank_idx]) if (scores and rank_idx < len(scores)) else (1.0 / float(rank_idx + 1))
+            ap_records_present.append((sc, is_tp))
+            ap_records_overall.append((sc, is_tp))
+
+        per_query.append(
+            {
+                "is_absent": False,
+                "tp": m50.tp,
+                "fp": m50.fp,
+                "fn": m50.fn,
+                "tp_75": m75.tp,
+                "fp_75": m75.fp,
+                "fn_75": m75.fn,
+                "mean_matched_iou": m50.mean_matched_iou,
+                "duplicate_fp": query_dup_fp,
+            }
+        )
+
+    precision_50, recall_50, f1_50 = _precision_recall_f1(present_tp_50, overall_fp_50, present_fn_50)
+    precision_75, recall_75, f1_75 = _precision_recall_f1(present_tp_75, overall_fp_75, present_fn_75)
+    present_prec_50, present_rec_50, present_f1_50 = _precision_recall_f1(present_tp_50, present_fp_50, present_fn_50)
+    present_prec_75, present_rec_75, present_f1_75 = _precision_recall_f1(present_tp_75, present_fp_75, present_fn_75)
+
+    il_mcc = compute_il_mcc(img_tp, img_fp, img_fn, img_tn)
+    cg_f1 = max(0.0, il_mcc) * present_f1_50
+    cg_f1_75 = max(0.0, il_mcc) * present_f1_75
+
+    summary: dict[str, float] = {
+        "f1_50": f1_50,
+        "f1_75": f1_75,
+        "cg_f1": cg_f1,
+        "cg_f1_75": cg_f1_75,
+        "il_mcc": il_mcc,
+        "ap50": compute_ap50_from_records(ap_records_overall, total_gt=total_gt_present),
+        "present_ap50": compute_ap50_from_records(ap_records_present, total_gt=total_gt_present),
+        "precision_50": precision_50,
+        "recall_50": recall_50,
+        "precision_75": precision_75,
+        "recall_75": recall_75,
+        "present_f1_50": present_f1_50,
+        "present_f1_75": present_f1_75,
+        "present_precision_50": present_prec_50,
+        "present_recall_50": present_rec_50,
+        "present_precision_75": present_prec_75,
+        "present_recall_75": present_rec_75,
+        "mean_matched_iou": (matched_iou_sum / float(matched_iou_count)) if matched_iou_count > 0 else 0.0,
+        "absent_fp_rate": float(np.mean(absent_fps)) if absent_fps else 0.0,
+        "absent_fp_boxes": float(absent_fp_boxes),
+        "duplicate_fp_rate": (
+            float(duplicate_fp_count) / float(total_present_pred_boxes) if total_present_pred_boxes > 0 else 0.0
+        ),
+        "n_queries": float(n),
+    }
+    for stratum in AREA_STRATA:
+        denom = gt_total_by_area[stratum]
+        summary[f"recall_50_{stratum}"] = (float(gt_hit50_by_area[stratum]) / float(denom)) if denom > 0 else 0.0
+        summary[f"recall_75_{stratum}"] = (float(gt_hit75_by_area[stratum]) / float(denom)) if denom > 0 else 0.0
+        summary[f"n_gt_{stratum}"] = float(denom)
+    return summary, per_query
 
 
 def compute_ap50_from_records(records: list[tuple[float, bool]], total_gt: int) -> float:
@@ -327,7 +585,7 @@ def extract_mcq_letter(text: str, valid_letters: str = "ABCDEFGHIJ") -> str | No
         if cand is not None:
             return cand
     patterns = (
-        r"(?:final\s+answer|answer|choice|option)\s*(?:is|:|=)\s*[\(\[\*`]*([A-Ja-j])(?:\)|\]|\*|`|\.|\b|$)",
+        r"(?:final\s+answer|answer|choice|option)\s*(?:is\s*[:=]?|[:=])\s*[\(\[\*`]*([A-Ja-j])(?:\)|\]|\*|`|\.|\b|$)",
         r"(?:^|\n)\s*[\(\[\*`]*([A-Ja-j])[\)\]\*`]*\s*(?:$|\n|\.)",
         r"\(([A-Ja-j])\)",
     )

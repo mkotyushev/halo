@@ -22,6 +22,8 @@ from scripts.eval.vision_metrics import (
     check_ifeval_instruction,
     compute_anls,
     compute_ap50_from_records,
+    compute_box_area_fraction,
+    compute_il_mcc,
     compute_iou,
     extract_mcq_letter,
     match_boxes_hungarian,
@@ -29,8 +31,11 @@ from scripts.eval.vision_metrics import (
     parse_count,
     pixel_xywh_to_norm1000,
     pixel_xyxy_to_norm1000,
+    resolve_box_area_stratum,
+    score_coco_det_dataset,
     score_counting,
     score_grounding,
+    score_grounding_dataset,
     score_ifeval_row,
     score_mcq,
     score_ocrbench,
@@ -61,11 +66,70 @@ def test_pixel_to_norm1000_conversions_and_iou():
 def test_score_grounding_threshold_and_parse_failure():
     gt = (100.0, 100.0, 300.0, 300.0)
     exact = score_grounding("[100, 100, 300, 300]", gt)
-    assert exact["acc50"] == 1.0 and exact["iou"] == pytest.approx(1.0) and exact["parsed"] == 1.0
+    assert exact["acc50"] == 1.0 and exact["acc75"] == 1.0 and exact["iou"] == pytest.approx(1.0) and exact["parsed"] == 1.0
+    coarse = score_grounding("[100, 100, 260, 260]", gt)
+    assert coarse["acc50"] == 1.0 and coarse["acc75"] == 0.0
     miss = score_grounding("[500, 500, 700, 700]", gt)
-    assert miss["acc50"] == 0.0 and miss["iou"] == 0.0 and miss["parsed"] == 1.0
+    assert miss["acc50"] == 0.0 and miss["acc75"] == 0.0 and miss["iou"] == 0.0 and miss["parsed"] == 1.0
     unparsed = score_grounding("I cannot tell.", gt)
-    assert unparsed["acc50"] == 0.0 and unparsed["parsed"] == 0.0
+    assert unparsed["acc50"] == 0.0 and unparsed["acc75"] == 0.0 and unparsed["parsed"] == 0.0
+
+
+def test_grounding_dataset_acc75_and_box_area_strata():
+    small_gt = (10.0, 10.0, 60.0, 60.0)  # 0.25% area
+    med_gt = (100.0, 100.0, 300.0, 300.0)  # 4% area
+    large_gt = (0.0, 0.0, 500.0, 500.0)  # 25% area
+    assert compute_box_area_fraction(small_gt) == pytest.approx(0.0025)
+    assert resolve_box_area_stratum(small_gt) == "small"
+    assert resolve_box_area_stratum(med_gt) == "medium"
+    assert resolve_box_area_stratum(large_gt) == "large"
+
+    summary = score_grounding_dataset(
+        [(10.0, 10.0, 60.0, 60.0), (100.0, 100.0, 260.0, 260.0), None],
+        [small_gt, med_gt, large_gt],
+    )
+    assert summary["acc50"] == pytest.approx(2.0 / 3.0)
+    assert summary["acc75"] == pytest.approx(1.0 / 3.0)
+    assert summary["acc50_small"] == 1.0 and summary["acc75_small"] == 1.0
+    assert summary["acc50_medium"] == 1.0 and summary["acc75_medium"] == 0.0
+    assert summary["acc50_large"] == 0.0 and summary["acc75_large"] == 0.0
+    assert summary["n_small"] == 1.0 and summary["n_medium"] == 1.0 and summary["n_large"] == 1.0
+
+
+def test_coco_det_folds_absent_fps_and_computes_cg_f1_and_f1_75():
+    gt_small = (0.0, 0.0, 50.0, 50.0)  # 0.25%
+    gt_large = (200.0, 200.0, 600.0, 600.0)  # 16%
+    # Query 0 (present): tight match on gt_small, coarse (IoU ~0.64) match on gt_large, plus 1 duplicate FP on gt_small
+    # Query 1 (absent): correctly returns []
+    # Query 2 (absent): hallucinates 2 boxes -> MUST penalize overall f1_50, f1_75, ap50, and il_mcc!
+    preds = [
+        [(0.0, 0.0, 50.0, 50.0), (200.0, 200.0, 520.0, 520.0), (2.0, 2.0, 48.0, 48.0)],
+        [],
+        [(10.0, 10.0, 100.0, 100.0), (300.0, 300.0, 400.0, 400.0)],
+    ]
+    gts = [[gt_small, gt_large], [], []]
+    is_absent = [False, True, True]
+
+    summary, details = score_coco_det_dataset(preds, gts, is_absent)
+    # Present-only: TP@50=2, FP@50=1, FN@50=0 -> present_prec=2/3, present_rec=1.0, present_f1=0.8
+    assert summary["present_f1_50"] == pytest.approx(0.8)
+    # Overall with 2 absent FP boxes folded in: TP@50=2, FP@50=3, FN@50=0 -> prec=2/5, rec=1.0, f1=4/7
+    assert summary["f1_50"] == pytest.approx(4.0 / 7.0)
+    assert summary["f1_50"] < summary["present_f1_50"]
+    assert summary["ap50"] < summary["present_ap50"]
+    # Tight IoU@75: only gt_small matches -> TP@75=1, present FP=2, overall FP=4, FN=1
+    assert summary["present_f1_75"] == pytest.approx(2.0 * (1.0 / 3.0) * 0.5 / ((1.0 / 3.0) + 0.5))
+    assert summary["f1_75"] == pytest.approx(2.0 * (1.0 / 5.0) * 0.5 / ((1.0 / 5.0) + 0.5))
+    # IL_MCC: img_tp=1, img_fp=1, img_fn=0, img_tn=1 -> (1*1 - 1*0) / sqrt(2*1*2*1) = 0.5
+    assert compute_il_mcc(1, 1, 0, 1) == pytest.approx(0.5)
+    assert summary["il_mcc"] == pytest.approx(0.5)
+    assert summary["cg_f1"] == pytest.approx(0.5 * 0.8)
+    assert summary["absent_fp_rate"] == pytest.approx(0.5)
+    assert summary["absent_fp_boxes"] == 2.0
+    assert summary["duplicate_fp_rate"] == pytest.approx(1.0 / 3.0)
+    assert summary["recall_50_small"] == 1.0 and summary["recall_75_small"] == 1.0
+    assert summary["recall_50_large"] == 1.0 and summary["recall_75_large"] == 0.0
+    assert details[0]["duplicate_fp"] == 1 and details[2]["absent_fp"] == 1.0
 
 
 def test_hungarian_matching_and_ap50():

@@ -34,11 +34,11 @@ from scripts.eval.vision_benchmarks import (
 )
 from scripts.eval.vision_metrics import (
     compute_anls,
-    compute_ap50_from_records,
-    match_boxes_hungarian,
     parse_boxes,
+    score_coco_det_dataset,
     score_counting,
     score_grounding,
+    score_grounding_dataset,
     score_ifeval_row,
     score_mcq,
     score_ocrbench,
@@ -323,29 +323,25 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
     """Compute task-level metrics and per-item audit records."""
     records: list[dict[str, Any]] = []
     if task in ("refcoco_m", "behavior_ground"):
-        ious: list[float] = []
-        acc50s: list[float] = []
-        parsed_flags: list[float] = []
+        pred_boxes_first: list[tuple[float, float, float, float] | None] = []
+        gt_boxes_all: list[tuple[float, float, float, float]] = []
         for item, pred in zip(items, predictions, strict=True):
+            boxes = parse_boxes(pred)
+            first_box = boxes[0] if boxes else None
+            pred_boxes_first.append(first_box)
+            gt_boxes_all.append(item.target)
             sc = score_grounding(pred, item.target)
-            ious.append(sc["iou"])
-            acc50s.append(sc["acc50"])
-            parsed_flags.append(sc["parsed"])
             records.append(
                 {
                     "id": item.item_id,
                     "prediction": pred,
+                    "pred_box": list(first_box) if first_box is not None else None,
                     "target": list(item.target),
                     "metrics": sc,
                     "metadata": item.metadata,
                 }
             )
-        summary = {
-            "acc50": float(np.mean(acc50s)) if acc50s else 0.0,
-            "mean_iou": float(np.mean(ious)) if ious else 0.0,
-            "parse_rate": float(np.mean(parsed_flags)) if parsed_flags else 0.0,
-            "n": float(len(items)),
-        }
+        summary = score_grounding_dataset(pred_boxes_first, gt_boxes_all)
         return summary, records
 
     if task == "countbench":
@@ -369,61 +365,25 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
         return summary, records
 
     if task == "coco_det":
-        total_tp = 0
-        total_fp = 0
-        total_fn = 0
-        total_gt_present = 0
-        ap_records: list[tuple[float, bool]] = []
-        absent_fps: list[float] = []
-        for item, pred in zip(items, predictions, strict=True):
-            pred_boxes = parse_boxes(pred)
-            is_absent = bool(item.metadata.get("is_absent"))
-            if is_absent:
-                has_fp = 1.0 if pred_boxes else 0.0
-                absent_fps.append(has_fp)
-                records.append(
-                    {
-                        "id": item.item_id,
-                        "prediction": pred,
-                        "is_absent": True,
-                        "num_pred_boxes": len(pred_boxes),
-                        "absent_fp": has_fp,
-                        "metadata": item.metadata,
-                    }
-                )
-            else:
-                gt_boxes = list(item.target)
-                match = match_boxes_hungarian(pred_boxes, gt_boxes)
-                total_tp += match.tp
-                total_fp += match.fp
-                total_fn += match.fn
-                total_gt_present += len(gt_boxes)
-                for rank_idx, is_tp in enumerate(match.matched_flags):
-                    ap_records.append((1.0 / float(rank_idx + 1), is_tp))
-                records.append(
-                    {
-                        "id": item.item_id,
-                        "prediction": pred,
-                        "is_absent": False,
-                        "tp": match.tp,
-                        "fp": match.fp,
-                        "fn": match.fn,
-                        "mean_matched_iou": match.mean_matched_iou,
-                        "metadata": item.metadata,
-                    }
-                )
-        precision = float(total_tp) / float(max(total_tp + total_fp, 1))
-        recall = float(total_tp) / float(max(total_tp + total_fn, 1))
-        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
-        ap50 = compute_ap50_from_records(ap_records, total_gt=total_gt_present)
-        summary = {
-            "f1_50": f1,
-            "ap50": ap50,
-            "precision_50": precision,
-            "recall_50": recall,
-            "absent_fp_rate": float(np.mean(absent_fps)) if absent_fps else 0.0,
-            "n_queries": float(len(items)),
-        }
+        pred_boxes_per_query = [parse_boxes(pred) for pred in predictions]
+        gt_boxes_per_query = [[] if item.metadata.get("is_absent") else list(item.target) for item in items]
+        is_absent_per_query = [bool(item.metadata.get("is_absent")) for item in items]
+        summary, per_query = score_coco_det_dataset(
+            pred_boxes_per_query, gt_boxes_per_query, is_absent_per_query
+        )
+        for item, pred, pred_boxes, gt_boxes, detail in zip(
+            items, predictions, pred_boxes_per_query, gt_boxes_per_query, per_query, strict=True
+        ):
+            records.append(
+                {
+                    "id": item.item_id,
+                    "prediction": pred,
+                    "pred_boxes": [list(b) for b in pred_boxes],
+                    "target": [list(b) for b in gt_boxes],
+                    **detail,
+                    "metadata": item.metadata,
+                }
+            )
         return summary, records
 
     if task == "ocrbench":
