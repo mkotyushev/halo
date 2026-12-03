@@ -475,9 +475,17 @@ class VisionTrainingArguments(ValidatedConfig):
     freeze_vision_tower: bool = field(
         default=False,
         metadata={
-            "help": "Freeze a multimodal checkpoint's vision and audio towers and their projectors, training the text "
-            "tower on image data. Refused with adapters, which freeze the base already, and on a checkpoint with no "
-            "tower."
+            "help": "Freeze a multimodal checkpoint's vision and audio towers (and their projectors unless "
+            "freeze_projector is explicitly set), training the text tower on image data. Refused with adapters, "
+            "which freeze the base already, and on a checkpoint with no tower."
+        },
+    )
+    freeze_projector: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Freeze standalone multimodal projectors (multi_modal_projector / mm_projector). Unset follows "
+            "freeze_vision_tower; set false with freeze_vision_tower: true to keep the projector trainable while "
+            "freezing the vision tower."
         },
     )
     min_pixels: int | None = field(

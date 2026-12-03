@@ -52,6 +52,8 @@ from halo.models.introspection.module_tree import (
     decoder_layers,
     embedding_module,
     media_module_names,
+    media_projector_module_names,
+    media_tower_module_names,
 )
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.media_placeholders import media_placeholder_ids, replaces_media_placeholder_ids
@@ -361,27 +363,48 @@ def reject_pp_media_placeholder_rows(datasets, model_config, processing_class) -
 
 
 def apply_vision_options(args, model, model_config, processing_class, *, is_vlm: bool) -> None:
-    """COLLECTIVE under ``freeze_vision_tower``, after :func:`configure_adapter_training`, so the freeze outlasts its
-    unfreeze patterns. A tower no text row reaches also stops being a parameter FSDP2 reduces on only some ranks; on an
-    image run that still trains one, a batch holding no image is refused where the reduces could not pair. Under an
-    adapter wrap the refusal waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist
-    yet."""
+    """COLLECTIVE under ``freeze_vision_tower`` or ``freeze_projector``, after :func:`configure_adapter_training`, so
+    the freeze outlasts its unfreeze patterns. A tower no text row reaches also stops being a parameter FSDP2 reduces on
+    only some ranks; on an image run that still trains a tower or projector, a batch holding no image is refused where
+    the reduces could not pair. Under an adapter wrap the refusal waits for :func:`carry_image_refusal_above_adapters`,
+    as the tower's adapters do not exist yet."""
     if args.min_pixels is not None or args.max_pixels is not None:
         if not is_vlm:
             raise ValueError("min_pixels / max_pixels bound images, and this run takes the text data path.")
         apply_image_pixel_bounds(processing_class, args.min_pixels, args.max_pixels)
-    if args.freeze_vision_tower:
+    explicit_freeze_projector = getattr(args, "freeze_projector", None)
+    freeze_projector = args.freeze_vision_tower if explicit_freeze_projector is None else explicit_freeze_projector
+    if args.freeze_vision_tower or freeze_projector:
         if model_config.use_peft:
             raise ValueError(
-                "freeze_vision_tower has nothing to do with adapters: they freeze the whole base already."
+                "freeze_vision_tower / freeze_projector has nothing to do with adapters: they freeze the whole base already."
             )
-        towers = media_module_names(model)
-        reason = (
-            None if towers else f"freeze_vision_tower: {type(model).__name__} holds no vision or audio tower here."
-        )
+        targets: list[str] = []
+        reason: str | None = None
+        if args.freeze_vision_tower and freeze_projector:
+            targets = media_module_names(model)
+            if not targets:
+                reason = f"freeze_vision_tower: {type(model).__name__} holds no vision or audio tower here."
+        elif args.freeze_vision_tower:
+            targets = media_tower_module_names(model)
+            projectors = media_projector_module_names(model)
+            if not targets:
+                reason = f"freeze_vision_tower: {type(model).__name__} holds no vision or audio tower here."
+            elif not projectors:
+                reason = (
+                    f"freeze_projector: false with freeze_vision_tower: true found no standalone projector module "
+                    f"(multi_modal_projector / mm_projector) on {type(model).__name__}."
+                )
+        else:
+            targets = media_projector_module_names(model)
+            if not targets:
+                reason = (
+                    f"freeze_projector: true found no standalone projector module "
+                    f"(multi_modal_projector / mm_projector) on {type(model).__name__}."
+                )
         reject_across_ranks(reason, "freeze_vision_tower", ValueError)
-        freeze_parameters_by_patterns(model, [f"{tower}.*" for tower in towers])
-    elif is_vlm and (wraps_in_peft_model(model_config) or _first_trained_tower_param(model) is not None):
+        freeze_parameters_by_patterns(model, [f"{target}.*" for target in targets])
+    if is_vlm and (wraps_in_peft_model(model_config) or _first_trained_tower_param(model) is not None):
         model.register_forward_pre_hook(_refuse_a_batch_holding_no_image, with_kwargs=True)
 
 

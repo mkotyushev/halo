@@ -13,6 +13,7 @@ from functools import partial
 from transformers import AutoTokenizer, PreTrainedModel
 from trl import SFTConfig
 
+from halo.callbacks.retention_canary import RetentionCanaryCallback
 from halo.config_validation import reject_non_default_args
 from halo.configs.distillation import SelfDistillScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
@@ -65,6 +66,11 @@ from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distillation.divergences import verify_same_token_ids
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
+from halo.trainers.distillation.vision_spatial import (
+    VisionSpatialAuxConfig,
+    VisionSpatialAuxModule,
+    build_stratified_eval_datasets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +162,7 @@ def _build_text_dataset_and_collator(
         generation_config=generation_config,
         **text_render_kwargs(args),
     )
-    keep = (args.confidence_field,) if args.confidence_field else ()
+    keep = tuple(dict.fromkeys(f for f in (args.confidence_field, args.spatial_task_type_field) if f))
     return (
         _encode_text_rows(collator, train_dataset, "train", num_proc, keep),
         None if eval_dataset is None else _encode_text_rows(collator, eval_dataset, "eval", num_proc, keep),
@@ -169,7 +175,18 @@ def _build_vlm_dataset_and_collator(
 ):
     """The over-length filter measures the hinted teacher branch, the longer: a row whose hint pushes it over would
     otherwise raise in one rank's collator and hang its peers."""
-    privileged = tuple(f for f in (args.sdpg_answer_field, args.privileged_solution_field, args.confidence_field) if f)
+    privileged = tuple(
+        dict.fromkeys(
+            f
+            for f in (
+                args.sdpg_answer_field,
+                args.privileged_solution_field,
+                args.confidence_field,
+                args.spatial_task_type_field,
+            )
+            if f
+        )
+    )
     hint_kwargs = {"answer_field": args.sdpg_answer_field, "solution_field": args.privileged_solution_field}
     measured_history = (
         None if hint_template is None else partial(teacher_history, hint_template=hint_template, **hint_kwargs)
@@ -196,6 +213,8 @@ def _build_vlm_dataset_and_collator(
         confidence_field=args.confidence_field,
         confidence_power=args.confidence_power,
         confidence_normalizer=_confidence_normalizer(ds["train"], ds.get("test"), args),
+        emit_spatial_metadata=args.vision_spatial_aux_enabled,
+        spatial_task_type_field=args.spatial_task_type_field,
         model_config=model_config,
         generation_config=generation_config,
         **hint_kwargs,
@@ -327,6 +346,10 @@ def main():
     # The data path follows the run: a multimodal student distilled on text-only rows is a text run. Decided before the
     # model load, which needs the checkpoint's processor for an image run.
     is_vlm = resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model)
+    if args.vision_spatial_aux_enabled and not is_vlm:
+        raise ValueError("Vision spatial auxiliary objectives require a VLM run with image rows, not a text-only run.")
+    if args.retention_canary_doc_anchors and not is_vlm:
+        raise ValueError("retention_canary_doc_anchors requires a VLM run with a vision tower and projector.")
 
     # One padded row per conversation in each branch: more than one per batch reaches the varlen kernel.
     attn_default = plan_row_attention(
@@ -367,6 +390,9 @@ def main():
 
     log_script_dataset_examples({"train": train_dataset, "test": eval_dataset}, tokenizer, args, sft_config)
 
+    if args.stratify_eval_by_task_type and eval_dataset is not None:
+        eval_dataset = build_stratified_eval_datasets(eval_dataset, args.spatial_task_type_field)
+
     reference_model = _load_sdpg_reference(
         args=args,
         model_config=model_config,
@@ -376,9 +402,28 @@ def main():
         attn_default=attn_default,
     )
 
+    vision_spatial_aux = None
+    if args.vision_spatial_aux_enabled:
+        vision_spatial_aux = VisionSpatialAuxModule(
+            model,
+            VisionSpatialAuxConfig(
+                spatial_targets_dir=args.spatial_targets_dir,
+                klal_coef=args.klal_coef,
+                klal_layers=tuple(args.klal_layers) if args.klal_layers is not None else None,
+                klal_proj_dim=args.klal_proj_dim,
+                presence_aux_coef=args.presence_aux_coef,
+                vfm_pre_coef=args.vfm_pre_coef,
+                vfm_post_coef=args.vfm_post_coef,
+                vis_anchor_coef=args.vis_anchor_coef,
+                aux_lr_scale=args.aux_lr_scale,
+            ),
+        )
+
     disable_trl_dataset_prep(sft_config)
 
     callbacks = configure_balancing_and_build_callbacks(args, sft_config, model, context)
+    if args.retention_canary_doc_anchors:
+        callbacks.append(RetentionCanaryCallback(args.retention_canary_doc_anchors))
 
     barrier()
 
@@ -399,6 +444,9 @@ def main():
         confidence_weight_opd=args.confidence_weight_opd,
         opd_exclude_eos=args.opd_exclude_eos,
         use_chunked_distillation_loss=args.use_chunked_distillation_loss,
+        vision_spatial_aux=vision_spatial_aux,
+        vision_lr_scale=args.vision_lr_scale,
+        projector_lr_scale=args.projector_lr_scale,
     )
     run_trainer(
         trainer,

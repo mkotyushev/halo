@@ -14,7 +14,12 @@ from transformers import Gemma4ImageProcessor, Qwen2VLImageProcessor
 from halo.configs.sft import SFTScriptArguments
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.entrypoints.data_setup import apply_vision_options
-from halo.models.introspection.module_tree import backbone_with_layers, media_module_names
+from halo.models.introspection.module_tree import (
+    backbone_with_layers,
+    media_module_names,
+    media_projector_module_names,
+    media_tower_module_names,
+)
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_VLM_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
 
 _COMPOSITES = {**TINY_MOE_VLM_FAMILIES, "qwen3_vl": TINY_QWEN3_VL_FAMILY}
@@ -81,6 +86,63 @@ def test_the_module_walk_names_each_tower_once():
     model.vision_tower = siglip
     model.embed_vision = torch.nn.Linear(1, 1)
     assert media_module_names(model) == ["vision_tower", "embed_vision"]
+
+
+def _synthetic_composite_with_projector() -> torch.nn.Module:
+    model = torch.nn.Module()
+    model.vision_tower = torch.nn.Linear(4, 4)
+    model.multi_modal_projector = torch.nn.Linear(4, 8)
+    model.language_model = torch.nn.Linear(8, 8)
+    return model
+
+
+def test_freeze_projector_false_keeps_projector_trainable_and_registers_image_hook():
+    model = _synthetic_composite_with_projector()
+    assert media_tower_module_names(model) == ["vision_tower"]
+    assert media_projector_module_names(model) == ["multi_modal_projector"]
+
+    apply_vision_options(
+        _options(freeze_vision_tower=True, freeze_projector=False),
+        model,
+        _no_adapters(),
+        None,
+        is_vlm=True,
+    )
+
+    assert not any(p.requires_grad for p in model.vision_tower.parameters())
+    assert all(p.requires_grad for p in model.multi_modal_projector.parameters())
+    assert all(p.requires_grad for p in model.language_model.parameters())
+    # Projector still trains on image rows only, so the FSDP2 no-image refusal hook must be registered.
+    assert model._forward_pre_hooks
+
+
+def test_freeze_projector_true_freezes_only_projector_when_tower_unfrozen():
+    model = _synthetic_composite_with_projector()
+    apply_vision_options(
+        _options(freeze_vision_tower=False, freeze_projector=True),
+        model,
+        _no_adapters(),
+        None,
+        is_vlm=True,
+    )
+
+    assert all(p.requires_grad for p in model.vision_tower.parameters())
+    assert not any(p.requires_grad for p in model.multi_modal_projector.parameters())
+    assert all(p.requires_grad for p in model.language_model.parameters())
+
+
+def test_freeze_projector_false_without_standalone_projector_refuses_loudly():
+    model = torch.nn.Module()
+    model.visual = torch.nn.Linear(4, 4)
+    model.language_model = torch.nn.Linear(4, 4)
+    with pytest.raises(ValueError, match="standalone projector"):
+        apply_vision_options(
+            _options(freeze_vision_tower=True, freeze_projector=False),
+            model,
+            _no_adapters(),
+            None,
+            is_vlm=True,
+        )
 
 
 def _grid(processing, side: int = 400) -> list[list[int]]:

@@ -143,7 +143,140 @@ class SDPGArguments(ValidatedConfig):
 
 
 @dataclass
+class VisionSpatialAuxArguments(ValidatedConfig):
+    """Opt-in spatial auxiliary objectives, per-component LR scales, stratified eval and doc-drift canary for VLM
+    self-distillation. Every knob defaults off so stock runs stay bit-for-bit unchanged."""
+
+    spatial_targets_dir: str | None = field(
+        default=None,
+        metadata={
+            "help": "Directory produced by precompute_spatial_targets.py holding offline SAM3-KLAL maps, presence "
+            "labels, C-RADIOv4-H maps and optional Ridge warm-start weights."
+        },
+    )
+    spatial_task_type_field: str | None = field(
+        default=None,
+        metadata={
+            "help": "Dataset column naming each row's task bucket (e.g. 'task_type') for task-gated spatial losses "
+            "and stratified evaluation."
+        },
+    )
+    klal_coef: float = field(
+        default=0.0,
+        metadata={"help": "Weight for B2 SAM3-KLAL spatial attention alignment on mid-late LLM layers (0 = off)."},
+    )
+    klal_layers: list[int] | None = field(
+        default=None,
+        metadata={"help": "0-based decoder layer indices tapped by B2 SAM3-KLAL; unset picks 4 mid-late layers."},
+    )
+    klal_proj_dim: int = field(
+        default=256,
+        metadata={"help": "Shared projection dimension for B2 SAM3-KLAL query-vision alignment."},
+    )
+    presence_aux_coef: float = field(
+        default=0.0,
+        metadata={"help": "Weight for B4 binary presence BCE head on the prompt-closing token (0 = off)."},
+    )
+    vfm_pre_coef: float = field(
+        default=0.0,
+        metadata={"help": "Weight for Dual-Tap Post-Norm C-RADIOv4-H distillation on projector.norm output (0 = off)."},
+    )
+    vfm_post_coef: float = field(
+        default=0.0,
+        metadata={"help": "Weight for Dual-Tap Post-Norm C-RADIOv4-H distillation on post-projector output (0 = off)."},
+    )
+    vis_anchor_coef: float = field(
+        default=0.0,
+        metadata={"help": "Weight for L_vis_anchor preserving frozen-base projector features on OCR/VQA rows (0 = off)."},
+    )
+    vision_lr_scale: float = field(
+        default=1.0,
+        metadata={"help": "Learning-rate multiplier applied to vision-tower parameter groups (default 1.0)."},
+    )
+    projector_lr_scale: float = field(
+        default=1.0,
+        metadata={"help": "Learning-rate multiplier applied to multimodal-projector parameter groups (default 1.0)."},
+    )
+    aux_lr_scale: float = field(
+        default=10.0,
+        metadata={"help": "Learning-rate multiplier applied to auxiliary spatial head parameters (default 10.0)."},
+    )
+    stratify_eval_by_task_type: bool = field(
+        default=False,
+        metadata={
+            "help": "Split the held-out eval split into named subsets (grounding_det_cnt, ocr_doc, self_replay) "
+            "using spatial_task_type_field so each capability logs its own eval loss."
+        },
+    )
+    retention_canary_doc_anchors: str | None = field(
+        default=None,
+        metadata={
+            "help": "Optional path to cached doc_canary_anchors.pt for RetentionCanaryCallback projector drift checks."
+        },
+    )
+
+    @property
+    def vision_spatial_aux_enabled(self) -> bool:
+        return any(
+            coef > 0.0
+            for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef, self.vis_anchor_coef)
+        )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        require_finite(
+            owner,
+            ge=0,
+            klal_coef=self.klal_coef,
+            presence_aux_coef=self.presence_aux_coef,
+            vfm_pre_coef=self.vfm_pre_coef,
+            vfm_post_coef=self.vfm_post_coef,
+            vis_anchor_coef=self.vis_anchor_coef,
+        )
+        require_finite(
+            owner,
+            gt=0,
+            vision_lr_scale=self.vision_lr_scale,
+            projector_lr_scale=self.projector_lr_scale,
+            aux_lr_scale=self.aux_lr_scale,
+        )
+        require_int(owner, ge=1, klal_proj_dim=self.klal_proj_dim)
+        if self.klal_layers is not None:
+            if not self.klal_layers or any(not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 for idx in self.klal_layers):
+                raise ValueError(f"{owner}: klal_layers must be a non-empty list of non-negative integers.")
+        needs_offline_store = any(
+            coef > 0.0 for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef)
+        )
+        if needs_offline_store and not self.spatial_targets_dir:
+            raise ValueError(
+                f"{owner}: spatial_targets_dir is required when any of klal_coef, presence_aux_coef, "
+                "vfm_pre_coef or vfm_post_coef is > 0."
+            )
+        if self.klal_coef <= 0.0:
+            reject_non_default_args(
+                "Self-distillation with klal_coef == 0",
+                self,
+                "klal_layers",
+                "klal_proj_dim",
+            )
+        if not self.vision_spatial_aux_enabled:
+            reject_non_default_args(
+                "Self-distillation with all vision spatial auxiliary coefficients off",
+                self,
+                "spatial_targets_dir",
+                "aux_lr_scale",
+            )
+        if (self.stratify_eval_by_task_type or self.vis_anchor_coef > 0.0) and not self.spatial_task_type_field:
+            raise ValueError(
+                f"{owner}: spatial_task_type_field is required when stratify_eval_by_task_type or "
+                "vis_anchor_coef > 0 is set."
+            )
+
+
+@dataclass
 class SelfDistillScriptArguments(
+    VisionSpatialAuxArguments,
     VisionTrainingArguments,
     ConversationRenderArguments,
     CommonScriptArguments,
@@ -238,6 +371,11 @@ class SelfDistillScriptArguments(
                 f"sdpg_hint_template names a slot whose column is unset ({unfilled}) while sdpg_beta_base > 0: "
                 f"no row could render the hint, so every teacher would run on the plain prompt. Set the "
                 f"column, or set sdpg_beta_base: 0."
+            )
+        if self.vis_anchor_coef > 0.0 and self.reference_kl_coef <= 0.0:
+            raise ValueError(
+                "vis_anchor_coef > 0 reads frozen-base projector features from the reference model pass, "
+                "which requires reference_kl_coef > 0. Set reference_kl_coef > 0 or disable vis_anchor_coef."
             )
         if self.sdpg_beta_base > 0 and not self.train_on_completions_only:
             raise ValueError(

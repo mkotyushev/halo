@@ -14,18 +14,34 @@ DECODER_LAYER_LIST_ATTRS: tuple[str, ...] = ("layers", "h", "layer")
 _DECODER_LAYER_INDEX = re.compile(rf"(?<![^.])(?:{'|'.join(map(re.escape, DECODER_LAYER_LIST_ATTRS))})\.(\d+)(?![^.])")
 # A composite's towers and the projectors beside them (``model.visual``, ``model.vision_tower``, ``model.embed_vision``,
 # ``model.audio_tower``, ``model.multi_modal_projector``), which only an image or audio row reaches.
-_MEDIA_MODULE_NAME = re.compile(r"visual|vision_\w+|\w+_vision|audio_\w+|\w+_audio|multi_modal_projector|mm_projector")
+_MEDIA_TOWER_NAME = re.compile(r"visual|vision_\w+|\w+_vision|audio_\w+|\w+_audio")
+_PROJECTOR_MODULE_NAME = re.compile(r"multi_modal_projector|mm_projector")
+_MEDIA_MODULE_NAME = re.compile(rf"{_MEDIA_TOWER_NAME.pattern}|{_PROJECTOR_MODULE_NAME.pattern}")
 
 
-def media_module_names(model: torch.nn.Module) -> list[str]:
-    """The outermost parameter-bearing modules named as a composite's towers and projectors, by their full names."""
+def _matching_outermost_module_names(model: torch.nn.Module, pattern: re.Pattern[str]) -> list[str]:
     names: list[str] = []
     for name, module in model.named_modules():
         leaf = name.rpartition(".")[2]
         nested = any(name.startswith(f"{outer}.") for outer in names)
-        if not nested and _MEDIA_MODULE_NAME.fullmatch(leaf) and next(module.parameters(), None) is not None:
+        if not nested and pattern.fullmatch(leaf) and next(module.parameters(), None) is not None:
             names.append(name)
     return names
+
+
+def media_module_names(model: torch.nn.Module) -> list[str]:
+    """The outermost parameter-bearing modules named as a composite's towers and projectors, by their full names."""
+    return _matching_outermost_module_names(model, _MEDIA_MODULE_NAME)
+
+
+def media_tower_module_names(model: torch.nn.Module) -> list[str]:
+    """The outermost parameter-bearing vision and audio encoder towers, excluding standalone projectors."""
+    return _matching_outermost_module_names(model, _MEDIA_TOWER_NAME)
+
+
+def media_projector_module_names(model: torch.nn.Module) -> list[str]:
+    """The outermost parameter-bearing multimodal projectors (``multi_modal_projector`` / ``mm_projector``)."""
+    return _matching_outermost_module_names(model, _PROJECTOR_MODULE_NAME)
 
 
 def find_attr_name(module: torch.nn.Module, candidates: Sequence[str]) -> str | None:

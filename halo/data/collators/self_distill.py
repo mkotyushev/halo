@@ -1,6 +1,7 @@
 """The SDPG self-distillation collators, text and VLM: the student batch plus a ``teacher_*`` branch whose last user
 turn carries the privileged hint."""
 
+import hashlib
 import math
 import string
 from collections.abc import Mapping, Sequence
@@ -20,6 +21,46 @@ from halo.data.completion_spans import (
 from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+
+
+def spatial_image_key(image: Any) -> str:
+    """Deterministic 16-hex digest of a PIL image's dimensions, mode and sampled pixels."""
+    if not (hasattr(image, "size") and hasattr(image, "getpixel")):
+        return ""
+    w, h = image.size
+    samples = (
+        image.getpixel((0, 0)),
+        image.getpixel((w // 2, h // 2)),
+        image.getpixel((max(0, w - 1), max(0, h - 1))),
+        image.getpixel((w // 4, h // 4)),
+        image.getpixel(((3 * w) // 4, (3 * h) // 4)),
+    )
+    return hashlib.sha256(f"{w}x{h}:{getattr(image, 'mode', '')}:{samples}".encode("utf-8")).hexdigest()[:16]
+
+
+def spatial_row_key(history: Sequence[Mapping[str, Any]], images: Sequence[Any] | None = None) -> str:
+    """Deterministic 16-hex content digest identifying a VLM row across shuffles, filters and reloads."""
+    hasher = hashlib.sha256()
+    for msg in history:
+        hasher.update(str(msg.get("role", "")).encode("utf-8"))
+        hasher.update(b"\x1f")
+        content = msg.get("content")
+        if isinstance(content, str):
+            hasher.update(content.encode("utf-8"))
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping) and part.get("type") == "text":
+                    hasher.update(str(part.get("text", "")).encode("utf-8"))
+                elif isinstance(part, Mapping):
+                    hasher.update(str(part.get("type", "")).encode("utf-8"))
+                hasher.update(b"\x1e")
+        hasher.update(b"\x1d")
+    for img in images or ():
+        img_key = spatial_image_key(img)
+        if img_key:
+            hasher.update(img_key.encode("utf-8"))
+            hasher.update(b"\x1c")
+    return hasher.hexdigest()[:16]
 
 
 def format_field_names(template: str) -> set[str]:
@@ -240,6 +281,17 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
             batch.update(self._pad(rows, "teacher_"))
             require_aligned_responses(batch)
         self._add_confidence_weights(batch, examples)
+        if self.emit_spatial_metadata:
+            batch["spatial_row_keys"] = [
+                spatial_row_key(example.get("history", []), example.get("images")) for example in examples
+            ]
+            batch["spatial_image_keys"] = [
+                spatial_image_key(imgs[0]) if (imgs := example.get("images")) else "" for example in examples
+            ]
+            if self.spatial_task_type_field is not None:
+                batch["spatial_task_types"] = [str(example.get(self.spatial_task_type_field) or "") for example in examples]
+            else:
+                batch["spatial_task_types"] = ["" for _ in examples]
         return batch
 
     def _pad(self, rows: list[dict[str, list[int]]], prefix: str) -> dict[str, torch.Tensor]:
@@ -271,12 +323,16 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
         confidence_power: float,
         confidence_field: str | None = None,
         confidence_normalizer: float | None = None,
+        emit_spatial_metadata: bool = False,
+        spatial_task_type_field: str | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._init_self_distill_fields(
             hint_template, answer_field, solution_field, confidence_field, confidence_power, confidence_normalizer
         )
+        self.emit_spatial_metadata = emit_spatial_metadata
+        self.spatial_task_type_field = spatial_task_type_field
 
     def audit_row(self, example: dict[str, Any]) -> dict[str, Any]:
         """Refuse a row whose branches would supervise different tokens; returns no columns. Reads the text before
@@ -312,6 +368,17 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
             require_aligned_responses(batch)
 
         self._add_confidence_weights(batch, examples)
+        if self.emit_spatial_metadata:
+            batch["spatial_row_keys"] = [
+                spatial_row_key(example.get("history", []), example.get("images")) for example in examples
+            ]
+            batch["spatial_image_keys"] = [
+                spatial_image_key(imgs[0]) if (imgs := example.get("images")) else "" for example in examples
+            ]
+            if self.spatial_task_type_field is not None:
+                batch["spatial_task_types"] = [str(example.get(self.spatial_task_type_field) or "") for example in examples]
+            else:
+                batch["spatial_task_types"] = ["" for _ in examples]
         return batch
 
 

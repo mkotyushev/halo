@@ -2,6 +2,7 @@
 as student ``pi(. | x, y_<t)`` and, no-grad, as teacher ``pi(. | c, x, y_<t)`` (``c`` = gold-answer hint), with
 ``L = L_sft + beta(k) * L_OPD + alpha * L_ref``."""
 
+import contextlib
 import functools
 import logging
 from dataclasses import dataclass
@@ -30,6 +31,11 @@ from halo.trainers.distillation.divergences import (
     token_divergence,
 )
 from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
+from halo.trainers.distillation.vision_spatial import (
+    SPATIAL_BATCH_KEYS,
+    VisionSpatialAuxModule,
+    apply_component_lr_scales,
+)
 from halo.trainers.full_logits_memory import LogitsWidth, warn_if_full_logits_large
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, ProjectedModel, reject_metrics_reading_logits
 from halo.trainers.loop.evaluation import split_rows_head
@@ -116,6 +122,9 @@ class DistributedSelfDistillationTrainer(
         opd_exclude_eos: bool,
         use_chunked_distillation_loss: bool,
         reference_model: torch.nn.Module | None = None,
+        vision_spatial_aux: VisionSpatialAuxModule | None = None,
+        vision_lr_scale: float = 1.0,
+        projector_lr_scale: float = 1.0,
         **kwargs,
     ):
         if reference_kl_coef > 0 and reference_model is None:
@@ -133,6 +142,9 @@ class DistributedSelfDistillationTrainer(
         self.opd_exclude_eos = opd_exclude_eos
         self.use_chunked_distillation_loss = use_chunked_distillation_loss
         self._reference_model = reference_model
+        self._vision_spatial_aux = vision_spatial_aux
+        self._vision_lr_scale = vision_lr_scale
+        self._projector_lr_scale = projector_lr_scale
         self._vision_reuse_setup = False
         self._vision_reuse_active = False
         self._vision_cache = None
@@ -140,6 +152,26 @@ class DistributedSelfDistillationTrainer(
         self._vision_replay = False
 
         super().__init__(*args, **kwargs)
+
+        if self._vision_spatial_aux is not None:
+            cfg = self.parallelism_config
+            unsupported = [
+                name
+                for name, size in (
+                    ("CP", cfg.cp_size),
+                    ("PP", cfg.pp_size),
+                    ("TP", cfg.tp_size),
+                    ("EP", cfg.ep_size),
+                    ("ETP", cfg.expert_tp_size),
+                )
+                if size > 1
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"VisionSpatialAuxModule supports single-GPU and FSDP2 data parallelism only; "
+                    f"unsupported parallelism axes active: {unsupported}."
+                )
+            self._vision_spatial_aux.register_dp_grad_sync(cfg.data_parallel_size)
 
         # Every rank builds the same collator, so this refusal is world-uniform and needs no collective.
         if self.sdpg.sdpg_beta_base != 0.0 and not getattr(self.data_collator, "builds_teacher_branch", False):
@@ -208,11 +240,39 @@ class DistributedSelfDistillationTrainer(
             )
         return self._chunked_loss_modules
 
+    def create_optimizer(self):
+        already_created = self.optimizer is not None
+        optimizer = super().create_optimizer()
+        if already_created:
+            return optimizer
+        if self._vision_lr_scale != 1.0 or self._projector_lr_scale != 1.0:
+            apply_component_lr_scales(
+                optimizer,
+                self.model,
+                vision_lr_scale=self._vision_lr_scale,
+                projector_lr_scale=self._projector_lr_scale,
+            )
+        if self._vision_spatial_aux is not None:
+            aux_named = [(f"_vision_spatial_aux.{n}", p) for n, p in self._vision_spatial_aux.named_parameters() if p.requires_grad]
+            if aux_named:
+                device = next(self.model.parameters()).device
+                self._vision_spatial_aux.to(device=device)
+                group: dict = {
+                    "params": [p for _, p in aux_named],
+                    "lr": float(self.args.learning_rate) * float(self._vision_spatial_aux.config.aux_lr_scale),
+                    "weight_decay": 0.0,
+                }
+                if any("param_names" in existing for existing in optimizer.param_groups):
+                    group["param_names"] = [n for n, _ in aux_named]
+                optimizer.add_param_group(group)
+        return optimizer
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         self._warn_once_on_empty_labels(inputs)
 
         teacher = {k[len("teacher_") :]: inputs.pop(k) for k in list(inputs) if k.startswith("teacher_")}
         confidence_weights = inputs.pop("confidence_weights", None)
+        spatial_meta = {k: inputs.pop(k) for k in SPATIAL_BATCH_KEYS if k in inputs}
 
         labels = inputs["labels"]
         model_inputs = logits_forward_inputs(inputs)
@@ -242,6 +302,16 @@ class DistributedSelfDistillationTrainer(
         if ref_loss is not None:
             loss = loss + self.reference_kl_coef * ref_loss
             metrics["reference_kl"] = ref_loss.detach()
+        if self._vision_spatial_aux is not None:
+            aux_loss, aux_metrics = self._vision_spatial_aux.compute_losses(
+                input_ids=model_inputs["input_ids"],
+                labels=labels,
+                image_sizes=model_inputs.get("image_sizes"),
+                spatial_meta=spatial_meta,
+                real_rows=real,
+            )
+            loss = loss + aux_loss
+            metrics.update(aux_metrics)
 
         self.store_batch_metrics(metrics, "train" if self.model.training else "eval", real)
 
@@ -252,7 +322,9 @@ class DistributedSelfDistillationTrainer(
     def _full_logits_losses(self, model, model_inputs, labels, teacher, real, confidence_weights, reuse):
         """``(student outputs, sft, opd or None, reference or None)`` from every model's full logits."""
         self._vision_record, self._vision_replay = reuse, False
-        student_outputs = model(**model_inputs)
+        capture = self._vision_spatial_aux.capture_student(model) if self._vision_spatial_aux is not None else contextlib.nullcontext()
+        with capture:
+            student_outputs = model(**model_inputs)
         self._vision_record = False
         student_logits, labels = split_rows_head(student_outputs.logits, real), split_rows_head(labels, real)
 
@@ -279,7 +351,12 @@ class DistributedSelfDistillationTrainer(
 
         ref_loss = None
         if self.reference_kl_coef > 0:
-            with torch.no_grad():
+            ref_capture = (
+                self._vision_spatial_aux.capture_reference(self._reference_model)
+                if self._vision_spatial_aux is not None
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), ref_capture:
                 ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
             ref_loss = self._reference_loss(student_logits, ref_logits, labels)
         return student_outputs, sft_loss, opd_loss, ref_loss
@@ -308,7 +385,12 @@ class DistributedSelfDistillationTrainer(
 
         reference = None
         if modules.reference is not None:
-            with torch.no_grad():
+            ref_capture = (
+                self._vision_spatial_aux.capture_reference(self._reference_model)
+                if self._vision_spatial_aux is not None
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), ref_capture:
                 hidden = modules.reference.backbone(**model_inputs).last_hidden_state
                 head = modules.reference.head.projector(self._reference_vocab_width)
                 reference = ProjectedTarget(
@@ -367,7 +449,9 @@ class DistributedSelfDistillationTrainer(
         privileged teacher, holding those tensors for the backward's recompute."""
         backbone = self._resolve_chunked_loss_modules().student.backbone
         self._vision_record, self._vision_replay = reuse, False
-        hidden = self._backbone_last_hidden_state(backbone, **model_inputs)
+        capture = self._vision_spatial_aux.capture_student(model) if self._vision_spatial_aux is not None else contextlib.nullcontext()
+        with capture:
+            hidden = self._backbone_last_hidden_state(backbone, **model_inputs)
         self._vision_record = False
         head = self._resolve_chunked_loss_modules().student.head.projector()
         student_rows = head.head_inputs_at(hidden, positions)
