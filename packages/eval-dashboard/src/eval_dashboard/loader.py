@@ -92,7 +92,7 @@ def _extract_task_means(summary: dict[str, Any]) -> dict[str, dict[str, float]]:
         for m_name, stat in metrics.items():
             if isinstance(stat, dict) and "mean" in stat:
                 out[task_id][m_name] = float(stat["mean"])
-            elif isinstance(stat, (int, float)):
+            elif isinstance(stat, int | float):
                 out[task_id][m_name] = float(stat)
     return out
 
@@ -103,7 +103,7 @@ def _extract_composites(summary: dict[str, Any], task_scores: dict[str, dict[str
     for key, stat in agg_comp.items():
         if isinstance(stat, dict) and "mean" in stat:
             out[key] = float(stat["mean"])
-        elif isinstance(stat, (int, float)):
+        elif isinstance(stat, int | float):
             out[key] = float(stat)
 
     # Guarantee consistent Tier 1, Tier 2, Retention, Vision, and overall average values even on older summaries.
@@ -212,7 +212,7 @@ class EvalRunRepository:
                 task_scores=task_scores,
                 composites=composites,
                 usage_totals={
-                    k: int(v) for k, v in (summary.get("usage_totals") or {}).items() if isinstance(v, (int, float))
+                    k: int(v) for k, v in (summary.get("usage_totals") or {}).items() if isinstance(v, int | float)
                 },
                 is_partial=is_partial,
             )

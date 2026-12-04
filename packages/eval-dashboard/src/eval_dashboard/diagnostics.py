@@ -104,7 +104,7 @@ def _extract_count_light(rec: dict[str, Any]) -> int | None:
         obj = json.loads(pred)
         if isinstance(obj, int) and not isinstance(obj, bool):
             return max(0, obj)
-        if isinstance(obj, dict) and isinstance(obj.get("count"), (int, float)):
+        if isinstance(obj, dict) and isinstance(obj.get("count"), int | float):
             return max(0, int(round(float(obj["count"]))))
     except json.JSONDecodeError:
         pass

@@ -615,3 +615,7 @@ def test_run_vlm_processor_enables_do_pad_for_pixtral_mixed_aspect_ratios():
     batch = run_vlm_processor(proc, ["[IMG] hi", "[IMG] yo"], [[img_wide], [img_tall]], padding=True)
     assert batch["pixel_values"].shape == (2, 3, 224, 224)
     assert batch["image_sizes"].tolist() == [[112, 224], [224, 112]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

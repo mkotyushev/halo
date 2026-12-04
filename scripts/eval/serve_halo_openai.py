@@ -11,6 +11,7 @@ import os
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from transformers import AutoProcessor
 
+from halo.env import env_pinned, env_str
 from halo.log import configure_cli_logging
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.finalization import finalize_loaded_model
@@ -65,34 +67,34 @@ def load_halo_vlm(
     dtype = DTYPE_BY_NAME[dtype_name]
     config = resolve_build_config(model_id, revision=revision, trust_remote_code=trust_remote_code)
     chosen_attn = resolve_eval_attn_implementation(config, attn_implementation)
-    if (
+    disable_flex_sliding = (
         chosen_attn == "sdpa"
-        and "HALO_FLEX_SLIDING" not in os.environ
+        and env_str("HALO_FLEX_SLIDING") is None
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] < 9
-    ):
-        # FlexAttention sliding tiles (head_dim=256) exceed Ampere SM86 101 KB shared memory.
-        os.environ["HALO_FLEX_SLIDING"] = "0"
-    resolved_attn = apply_family_patches(config, chosen_attn)
-    load_attn: Any = resolved_attn
-    if getattr(config, "audio_config", None) is not None and "gemma4" in str(getattr(config, "model_type", "")).lower():
-        # Gemma4AudioModel only supports eager attention; keep fast SDPA/flex on text + vision towers.
-        load_attn = {
-            "": str(resolved_attn or chosen_attn),
-            "text_config": str(resolved_attn or chosen_attn),
-            "vision_config": "sdpa",
-            "audio_config": "eager",
-        }
-    model = auto_load_model(
-        model_id,
-        revision=revision,
-        config=config,
-        dtype=dtype,
-        attn_implementation=load_attn,
-        device_map="cuda" if torch.cuda.is_available() else "cpu",
-        trust_remote_code=trust_remote_code,
     )
-    finalize_loaded_model(model)
+    # FlexAttention sliding tiles (head_dim=256) exceed Ampere SM86 101 KB shared memory.
+    with env_pinned("HALO_FLEX_SLIDING", "0") if disable_flex_sliding else nullcontext():
+        resolved_attn = apply_family_patches(config, chosen_attn)
+        load_attn: Any = resolved_attn
+        if getattr(config, "audio_config", None) is not None and "gemma4" in str(getattr(config, "model_type", "")).lower():
+            # Gemma4AudioModel only supports eager attention; keep fast SDPA/flex on text + vision towers.
+            load_attn = {
+                "": str(resolved_attn or chosen_attn),
+                "text_config": str(resolved_attn or chosen_attn),
+                "vision_config": "sdpa",
+                "audio_config": "eager",
+            }
+        model = auto_load_model(
+            model_id,
+            revision=revision,
+            config=config,
+            dtype=dtype,
+            attn_implementation=load_attn,
+            device_map="cuda" if torch.cuda.is_available() else "cpu",
+            trust_remote_code=trust_remote_code,
+        )
+        finalize_loaded_model(model)
     if adapter_dir is not None:
         logger.info("Loading PEFT adapter from %s", adapter_dir)
         model = PeftModel.from_pretrained(model, adapter_dir)
