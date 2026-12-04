@@ -286,6 +286,29 @@ def _encode_jpeg_b64(img: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _extract_prose_from_api_response(data: dict[str, Any]) -> str:
+    """Extract plain thought prose from an OpenAI/Mistral/Nebius chat-completion payload."""
+    msg = data["choices"][0]["message"]
+    raw_content = msg.get("content")
+    if isinstance(raw_content, list):
+        text_parts = [
+            str(part.get("text", ""))
+            for part in raw_content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        prose = " ".join(text_parts).strip()
+    else:
+        prose = str(raw_content or "").strip()
+
+    # Strip accidental <think>...</think> wrappers or markdown fences if a model still emits them.
+    m = _THINK_RE.fullmatch(prose)
+    if m is not None:
+        prose = m.group(1).strip()
+    prose = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", prose).strip()
+    prose = re.sub(r"</?think>", "", prose, flags=re.IGNORECASE).strip()
+    return " ".join(prose.split())
+
+
 def verbalize_with_api(
     skeleton: FactSkeleton,
     image: Image.Image,
@@ -295,7 +318,7 @@ def verbalize_with_api(
     api_key: str,
     timeout: float,
 ) -> str:
-    """Call Mistral or Nebius vision API with an audit overlay + strict fact skeleton to write natural prose."""
+    """Call Mistral or Nebius vision API with an audit overlay + strict fact skeleton, then wrap with exact GT answer."""
     url = MISTRAL_API_BASE if provider == "mistral" else NEBIUS_API_BASE
     overlay = (
         render_audit_overlay(image, [], [])
@@ -305,7 +328,7 @@ def verbalize_with_api(
     b64 = _encode_jpeg_b64(overlay)
     answer_str = format_canonical_answer(skeleton)
 
-    max_words = 40 if skeleton.is_dense else 95
+    max_words = 35 if skeleton.is_dense else 80
     fact_json = json.dumps(
         {
             "concept": skeleton.concept,
@@ -319,21 +342,28 @@ def verbalize_with_api(
             "num_recovered_missed_boxes": len(skeleton.missed_gt_boxes),
         }
     )
+    overlay_hint = (
+        "Inspect the image directly to verify the exact count."
+        if (skeleton.task_type == "counting" and skeleton.present)
+        else "Green boxes (GT) are verified true instances; red boxes (FP) are draft false-positive distractors to reject."
+    )
     prompt = (
-        "You are writing a concise, natural visual-inspection thought process for a vision-language model.\n"
-        "Green boxes (GT) are verified true instances; red boxes (FP) are draft false-positive distractors to reject.\n"
+        "Write a concise, calm 2-3 sentence internal visual-inspection note for a vision-language model.\n"
+        f"{overlay_hint}\n"
         f"Original user query: {skeleton.user_prompt}\n"
-        f"Verified facts (DO NOT contradict or alter any number or presence verdict): {fact_json}\n"
-        f"Write ONLY:\n<think>\n<2-3 calm, natural sentences under {max_words} words referencing the visual scene; "
-        "do NOT mention green/red overlay colors or 'GT'/'FP' labels>\n</think>\n"
-        f"{answer_str}\n"
-        "Copy the final answer line verbatim."
+        f"Verified facts (DO NOT contradict any count or presence verdict): {fact_json}\n"
+        f"Rules:\n"
+        f"- Stay under {max_words} words, plain prose only (no JSON, no coordinates, no markdown, no XML tags).\n"
+        "- Reference real visual details/regions of the scene (e.g. background, left/right, occlusion, lookalikes).\n"
+        "- NEVER mention overlay colors ('green box', 'red box') or labels ('GT', 'FP').\n"
+        "- If present is false, explicitly state that none are visible/present.\n"
+        "- If stating a final count, it MUST equal gt_count (for counting) or num_final_boxes."
     )
 
     payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 320 if not skeleton.is_dense else 512,
+        "max_tokens": 160,
         "messages": [
             {
                 "role": "user",
@@ -346,6 +376,9 @@ def verbalize_with_api(
     }
     if provider == "mistral":
         payload["random_seed"] = 42
+    elif provider == "nebius":
+        # Disable hidden server-side reasoning so all tokens go directly into the concise visual-inspection prose.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     resp = requests.post(
         url,
@@ -354,9 +387,8 @@ def verbalize_with_api(
         timeout=timeout,
     )
     resp.raise_for_status()
-    data = resp.json()
-    content = str(data["choices"][0]["message"]["content"]).strip()
-    return content
+    prose = _extract_prose_from_api_response(resp.json())
+    return f"<think>\n{prose}\n</think>\n{answer_str}"
 
 
 def verify_trace_output(
@@ -384,8 +416,8 @@ def verify_trace_output(
     if _zlib_ratio(thought) < min_zlib_ratio or _zlib_ratio(final_part) < min_zlib_ratio:
         return False, "zlib_loop_detected"
 
-    # Reject overlay color leaks from paraphrasing prompt
-    if re.search(r"\b(?:GT\d+|FP\d+|green\s+box|red\s+overlay)\b", thought, re.IGNORECASE):
+    # Reject overlay color/label leaks from paraphrasing prompt
+    if re.search(r"\b(?:GT\d+|FP\d+|green\s+box(?:es)?|red\s+box(?:es)?|red\s+overlay|green\s+overlay)\b", thought, re.IGNORECASE):
         return False, "overlay_meta_leak"
 
     # Exact final answer verification

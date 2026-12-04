@@ -14,6 +14,7 @@ from PIL import Image
 
 from scripts.before_training.build_sam3_traces import (
     FactSkeleton,
+    _extract_prose_from_api_response,
     build_deterministic_trace,
     compute_hungarian_diff,
     render_audit_overlay,
@@ -358,6 +359,30 @@ def test_build_sam3_traces_cli_dry_run_and_overlay(tmp_path: Path):
         assert rec["prompt"][0]["role"] == "user"
         assert rec["completions"][0][0]["role"] == "assistant"
         assert "<think>" in rec["completions"][0][0]["content"]
+
+
+def test_extract_prose_from_api_response_handles_strings_blocks_and_tags():
+    assert (
+        _extract_prose_from_api_response({"choices": [{"message": {"content": "Two birds sit on the fence."}}]})
+        == "Two birds sit on the fence."
+    )
+    assert (
+        _extract_prose_from_api_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "thinking", "thinking": "ignored"},
+                                {"type": "text", "text": "<think>\nClean scene note.\n</think>\n[[1,2,3,4]]"},
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        == "Clean scene note."
+    )
 
 
 def test_whitecircle_grounding_traces_checklist_parses_cleanly():
