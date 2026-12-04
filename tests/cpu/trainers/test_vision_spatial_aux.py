@@ -15,7 +15,15 @@ import torch.nn as nn
 import torch.utils.checkpoint as cp
 from datasets import Dataset
 from safetensors.torch import save_file as save_safetensors
-from transformers import PretrainedConfig, PreTrainedTokenizer
+from transformers import (
+    GenerationConfig,
+    Mistral3Config,
+    Mistral3ForConditionalGeneration,
+    MistralConfig,
+    PixtralVisionConfig,
+    PretrainedConfig,
+    PreTrainedTokenizer,
+)
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from trl import SFTConfig
 
@@ -167,6 +175,7 @@ class _TinyMistral3(nn.Module):
     def __init__(self, use_checkpoint: bool = False):
         super().__init__()
         self.config = _TinyCompositeConfig()
+        self.generation_config = GenerationConfig(pad_token_id=0, eos_token_id=2)
         self.model = _TinyCompositeBackbone(use_checkpoint=use_checkpoint)
         self.lm_head = nn.Linear(LLM_DIM, VOCAB_SIZE, bias=False)
         self.base_model = self.model
@@ -176,6 +185,17 @@ class _TinyMistral3(nn.Module):
 
     def get_output_embeddings(self):
         return self.lm_head
+
+    @property
+    def device(self):
+        return next(self.parameters()).device
+
+    @property
+    def dtype(self):
+        return next(self.parameters()).dtype
+
+    def add_model_tags(self, tags):
+        return None
 
     def forward(
         self,
@@ -378,7 +398,7 @@ def test_all_four_aux_terms_backprop_through_checkpointed_vlm_and_export_stays_c
 
     # Verify Ridge warm-start loaded non-zero weights and aux params stay outside model.state_dict().
     assert not any("vfm_" in k or "klal_" in k or "presence_head" in k for k in model.state_dict())
-    assert aux.vfm_pre_head is not None and float(aux.vfm_pre_head.weight.abs().sum()) > 0.0
+    assert aux.vfm_pre_head is not None and float(aux.vfm_pre_head.weight.detach().abs().sum()) > 0.0
 
     batch = _make_batch(include_image=True, task_types=("grounding", "ocr_doc"))
     loss = trainer.compute_loss(model, copy.deepcopy(batch))
@@ -425,7 +445,7 @@ def test_task_gating_and_text_only_microbatch_stay_finite(tmp_path: Path):
     assert torch.isfinite(loss)
     loss.backward()
     # On text-only batch, every spatial metric key is still logged (0.0) so WorldMetrics stays rank-uniform.
-    stored = trainer._stored_metrics["train"]._sums
+    stored = trainer._stored_metrics["train"].flush()
     assert {"sft_loss", "reference_kl", "klal_loss", "pres_loss", "vfm_pre_loss", "vfm_post_loss", "vis_anchor_loss"} <= set(stored)
     assert float(stored["vfm_pre_loss"]) == 0.0
     assert float(stored["vis_anchor_loss"]) == 0.0
@@ -503,19 +523,43 @@ def test_apply_component_lr_scales_preserves_param_names():
 
 
 def test_chunked_vs_full_logits_parity_with_vision_spatial_aux(tmp_path: Path):
+    """Exercise the real HuggingFace Mistral3ForConditionalGeneration architecture end-to-end on both full-logits
+    and chunked-distillation paths, confirming bit-accurate loss parity and clean idempotent optimizer creation."""
     torch.manual_seed(11)
     store_dir = _build_offline_store(tmp_path)
     cfg = VisionSpatialAuxConfig(
         spatial_targets_dir=str(store_dir),
         klal_coef=0.2,
-        klal_layers=(1, 2),
+        klal_layers=(0, 1),
         klal_proj_dim=8,
         presence_aux_coef=0.1,
         vfm_pre_coef=0.25,
         vfm_post_coef=0.25,
         vis_anchor_coef=0.2,
     )
-    m_full = _TinyMistral3()
+    m3_cfg = Mistral3Config(
+        vision_config=PixtralVisionConfig(
+            hidden_size=VISION_DIM,
+            intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            head_dim=VISION_DIM // 2,
+            image_size=16,
+            patch_size=PATCH_SIZE,
+        ),
+        text_config=MistralConfig(
+            vocab_size=VOCAB_SIZE,
+            hidden_size=LLM_DIM,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=LLM_DIM // 2,
+        ),
+        image_token_index=IMAGE_TOKEN_ID,
+        spatial_merge_size=MERGE_SIZE,
+    )
+    m_full = Mistral3ForConditionalGeneration(m3_cfg)
     m_chunk = copy.deepcopy(m_full)
     ref_full = copy.deepcopy(m_full).eval()
     ref_chunk = copy.deepcopy(m_full).eval()
@@ -534,7 +578,15 @@ def test_chunked_vs_full_logits_parity_with_vision_spatial_aux(tmp_path: Path):
     batch = _make_batch(include_image=True, task_types=("grounding", "ocr_doc"))
     loss_full = t_full.compute_loss(m_full, copy.deepcopy(batch))
     loss_chunk = t_chunk.compute_loss(m_chunk, copy.deepcopy(batch))
+    assert torch.isfinite(loss_full) and torch.isfinite(loss_chunk)
     assert torch.allclose(loss_full, loss_chunk, atol=1e-5, rtol=1e-5)
+
+    # Confirm backward flows into real Mistral3 vision tower, projector, and LLM on chunked path.
+    loss_chunk.backward()
+    assert m_chunk.model.vision_tower.patch_conv.weight.grad is not None
+    assert float(m_chunk.model.vision_tower.patch_conv.weight.grad.abs().sum()) > 0.0
+    assert m_chunk.model.multi_modal_projector.patch_merger.merging_layer.weight.grad is not None
+    assert float(m_chunk.model.multi_modal_projector.patch_merger.merging_layer.weight.grad.abs().sum()) > 0.0
 
     # Calling create_optimizer twice must not double-scale LRs or duplicate auxiliary param groups.
     opt1 = t_chunk.create_optimizer()

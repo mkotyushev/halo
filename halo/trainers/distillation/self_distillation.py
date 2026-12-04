@@ -151,27 +151,30 @@ class DistributedSelfDistillationTrainer(
         self._vision_record = False
         self._vision_replay = False
 
+        if self._vision_spatial_aux is not None:
+            cfg = kwargs.get("parallelism_config")
+            if cfg is not None:
+                unsupported = [
+                    name
+                    for name, size in (
+                        ("CP", cfg.cp_size),
+                        ("PP", cfg.pp_size),
+                        ("TP", cfg.tp_size),
+                        ("EP", cfg.ep_size),
+                        ("ETP", cfg.expert_tp_size),
+                    )
+                    if size > 1
+                ]
+                if unsupported:
+                    raise ValueError(
+                        f"VisionSpatialAuxModule supports single-GPU and FSDP2 data parallelism only; "
+                        f"unsupported parallelism axes active: {unsupported}."
+                    )
+
         super().__init__(*args, **kwargs)
 
         if self._vision_spatial_aux is not None:
-            cfg = self.parallelism_config
-            unsupported = [
-                name
-                for name, size in (
-                    ("CP", cfg.cp_size),
-                    ("PP", cfg.pp_size),
-                    ("TP", cfg.tp_size),
-                    ("EP", cfg.ep_size),
-                    ("ETP", cfg.expert_tp_size),
-                )
-                if size > 1
-            ]
-            if unsupported:
-                raise ValueError(
-                    f"VisionSpatialAuxModule supports single-GPU and FSDP2 data parallelism only; "
-                    f"unsupported parallelism axes active: {unsupported}."
-                )
-            self._vision_spatial_aux.register_dp_grad_sync(cfg.data_parallel_size)
+            self._vision_spatial_aux.register_dp_grad_sync(self.parallelism_config.data_parallel_size)
 
         # Every rank builds the same collator, so this refusal is world-uniform and needs no collective.
         if self.sdpg.sdpg_beta_base != 0.0 and not getattr(self.data_collator, "builds_teacher_branch", False):
