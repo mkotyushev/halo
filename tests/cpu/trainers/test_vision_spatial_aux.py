@@ -14,12 +14,15 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint as cp
 from datasets import Dataset
+from PIL import Image
 from safetensors.torch import save_file as save_safetensors
 from transformers import (
     GenerationConfig,
     Mistral3Config,
     Mistral3ForConditionalGeneration,
     MistralConfig,
+    PixtralImageProcessor,
+    PixtralProcessor,
     PixtralVisionConfig,
     PretrainedConfig,
     PreTrainedTokenizer,
@@ -29,6 +32,7 @@ from trl import SFTConfig
 
 from halo.callbacks.retention_canary import RetentionCanaryCallback
 from halo.configs.distillation import SelfDistillScriptArguments
+from halo.data.vlm_render import run_vlm_processor
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
@@ -597,11 +601,6 @@ def test_chunked_vs_full_logits_parity_with_vision_spatial_aux(tmp_path: Path):
 
 def test_run_vlm_processor_enables_do_pad_for_pixtral_mixed_aspect_ratios():
     """Ministral-3 ships PixtralImageProcessor with do_pad=None; run_vlm_processor must pad mixed aspect ratios."""
-    from PIL import Image
-    from transformers import PixtralImageProcessor, PixtralProcessor
-
-    from halo.data.vlm_render import run_vlm_processor
-
     img_proc = PixtralImageProcessor(do_pad=None, patch_size=14, size={"longest_edge": 224})
     tok = _DummyTokenizer()
     tok.add_special_tokens({"additional_special_tokens": ["[IMG]", "[IMG_BREAK]", "[IMG_END]"]})
