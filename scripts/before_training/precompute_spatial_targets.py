@@ -40,6 +40,14 @@ RADIO_REPO_ID = "nvidia/C-RADIOv4-H"
 SAM3_REPO_ID = "facebook/sam3"
 RIDGE_SCALE_GRID: tuple[float, ...] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
+_COUNT_PHRASE_RE = re.compile(
+    r"how many\s+(.+?)\s+(?:instances?\s+are|are\s+there|are\s+visible|are\s+in|can\s+you\s+see|do\s+you\s+see)",
+    re.IGNORECASE,
+)
+_LOCATE_PHRASE_RE = re.compile(
+    r"(?:locate|detect|find)\s+(?:all\s+(?:instances\s+of\s+)?)?(.+?)(?:\.|,|\s+in\s+(?:this|the)\s+image|\s+and\s+return|\s+respond)",
+    re.IGNORECASE,
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -128,6 +136,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum held-out test ocr_doc images saved to doc_canary_anchors.pt (default: %(default)s).",
     )
     parser.add_argument(
+        "--ridge_anchor_mode",
+        type=str,
+        choices=("hybrid_mask_dense", "dense_all"),
+        default="hybrid_mask_dense",
+        help="Anchor sampling for Vision-End Ridge warm-start (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--precompute_concept_targets",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Extract offline SAM 3 text_encoder B5 concept embeddings [content_mean_256, eos_256] and LLM Ridge warm-starts.",
+    )
+    parser.add_argument(
+        "--concept_warmstart_layers",
+        type=str,
+        default="12,24",
+        help="Comma-separated LLM decoder layer indices for B5 concept-end Ridge warm-start (empty disables).",
+    )
+    parser.add_argument(
         "--skip_sam3",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -150,9 +177,16 @@ def _extract_user_prompt(history: list[dict[str, Any]]) -> str:
 
 
 def _extract_query_phrase(user_prompt: str) -> str:
+    """Extract the clean short concept noun phrase from detection, abstention, counting, or grounding prompts."""
     match = _QUOTED_PHRASE_RE.search(user_prompt)
     if match:
         return match.group(1).strip()
+    cnt_match = _COUNT_PHRASE_RE.search(user_prompt)
+    if cnt_match:
+        return cnt_match.group(1).strip(" '\"?.!,")
+    loc_match = _LOCATE_PHRASE_RE.search(user_prompt)
+    if loc_match:
+        return loc_match.group(1).strip(" '\"?.!,")
     return user_prompt.strip()[:80]
 
 
@@ -254,25 +288,44 @@ def _verify_collator_key_roundtrip(
     return hit_rate
 
 
-def _extract_klal_maps(
+def _extract_klal_and_concept_targets(
     klal_items: list[dict[str, Any]],
+    unique_concepts: list[str],
     *,
     grid_size: int,
     batch_size: int,
     iou_threshold: float,
     skip_sam3: bool,
+    precompute_concepts: bool,
     device: torch.device,
     dtype: torch.dtype,
-) -> tuple[torch.Tensor, dict[str, int], dict[str, Any]]:
-    """Build normalized ``[N, grid, grid]`` fp16 KLAL maps blending SAM 3 matched silhouettes with GT boxes."""
+) -> tuple[
+    torch.Tensor,
+    dict[str, int],
+    dict[str, torch.Tensor],
+    dict[str, Any],
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Build normalized ``[N, grid, grid]`` KLAL maps, per-image foreground masks, and optional B5 concept targets."""
     klal_index: dict[str, int] = {}
-    if not klal_items:
-        return torch.zeros((0, grid_size, grid_size), dtype=torch.float16), klal_index, {"total": 0, "sam3_matched": 0}
+    fg_masks_by_img_key: dict[str, torch.Tensor] = {}
+    empty_concepts = torch.zeros((0, 512), dtype=torch.float16)
+    empty_bos = torch.zeros((256,), dtype=torch.float16)
+    if not klal_items and not (precompute_concepts and unique_concepts and not skip_sam3):
+        return (
+            torch.zeros((0, grid_size, grid_size), dtype=torch.float16),
+            klal_index,
+            fg_masks_by_img_key,
+            {"total": 0, "sam3_matched": 0},
+            empty_concepts,
+            empty_bos,
+        )
 
     sam_model: Sam3Model | None = None
     sam_processor: Sam3Processor | None = None
     if not skip_sam3:
-        logger.info("Loading frozen SAM 3 (%s) for KLAL silhouette extraction...", SAM3_REPO_ID)
+        logger.info("Loading frozen SAM 3 (%s) for KLAL silhouettes & B5 concept targets...", SAM3_REPO_ID)
         sam_model = Sam3Model.from_pretrained(SAM3_REPO_ID, trust_remote_code=False, dtype=dtype).to(device).eval()
         sam_processor = Sam3Processor.from_pretrained(SAM3_REPO_ID, trust_remote_code=False)
 
@@ -331,6 +384,17 @@ def _extract_klal_maps(
                 klal_index[item["row_key"]] = len(maps)
                 maps.append(_pool_to_klal_dist(blended, grid_size))
 
+                img_key = item.get("img_key")
+                if img_key:
+                    fg_grid = (
+                        F.adaptive_avg_pool2d(blended.unsqueeze(0).unsqueeze(0).float(), (grid_size, grid_size))
+                        .squeeze(0)
+                        .squeeze(0)
+                        .clamp(0.0, 1.0)
+                    )
+                    prev = fg_masks_by_img_key.get(img_key)
+                    fg_masks_by_img_key[img_key] = fg_grid if prev is None else torch.maximum(prev, fg_grid)
+
             done = min(start + batch_size, len(klal_items))
             if done % 200 == 0 or done == len(klal_items):
                 logger.info(
@@ -340,22 +404,53 @@ def _extract_klal_maps(
                     100.0 * total_matched / max(1, done),
                 )
 
+        # Extract offline B5 SAM 3 text_encoder embeddings [content_mean_256, eos_256] while SAM 3 is loaded.
+        concept_embeds = empty_concepts
+        concept_global_bos = empty_bos
+        if precompute_concepts and unique_concepts and sam_model is not None and sam_processor is not None:
+            c_vecs: list[torch.Tensor] = []
+            bos_vecs: list[torch.Tensor] = []
+            for phrase in unique_concepts:
+                tin = sam_processor(text=phrase, return_tensors="pt")
+                tout = sam_model.get_text_features(
+                    input_ids=tin["input_ids"].to(device),
+                    attention_mask=tin["attention_mask"].to(device),
+                    return_dict=True,
+                )
+                pool = tout.pooler_output[0].float().cpu()  # [T, 256]
+                active_idx = torch.where(tin["attention_mask"][0].bool())[0]
+                if active_idx.numel() == 0:
+                    active_idx = torch.tensor([0], dtype=torch.long)
+                bos_v = pool[active_idx[0]]
+                eos_v = pool[active_idx[-1]]
+                content_v = pool[active_idx[1:-1]].mean(dim=0) if active_idx.numel() > 2 else eos_v
+                bos_vecs.append(bos_v)
+                c_vecs.append(torch.cat([content_v, eos_v], dim=-1))
+            concept_embeds = torch.stack(c_vecs, dim=0).to(dtype=torch.float16)
+            concept_global_bos = torch.stack(bos_vecs, dim=0).mean(dim=0).to(dtype=torch.float16)
+            logger.info(
+                "Extracted B5 SAM 3 concept targets: %d unique concepts (%s)",
+                len(unique_concepts),
+                tuple(concept_embeds.shape),
+            )
+
     del sam_model, sam_processor
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    stacked = torch.stack(maps, dim=0)
+    stacked = torch.stack(maps, dim=0) if maps else torch.zeros((0, grid_size, grid_size), dtype=torch.float16)
     summary = {
         "total": len(maps),
         "sam3_matched": total_matched,
         "sam3_match_rate": round(total_matched / max(1, len(maps)), 4),
+        "unique_fg_mask_images": len(fg_masks_by_img_key),
         "by_task": {
             task: {**counts, "match_rate": round(counts["sam3_matched"] / max(1, counts["total"]), 4)}
             for task, counts in sorted(stats_by_task.items())
         },
     }
-    return stacked, klal_index, summary
+    return stacked, klal_index, fg_masks_by_img_key, summary, concept_embeds, concept_global_bos
 
 
 def _extract_radio_features(
@@ -430,13 +525,162 @@ def _load_student_vision_modules(
     return vision_tower, projector, processor
 
 
+def _build_hybrid_mask_dense_pairs(
+    x_grid: torch.Tensor,
+    y_grid: torch.Tensor,
+    fg_masks: torch.Tensor | None,
+    *,
+    sink_quantile: float = 0.98,
+    fg_pool_repeat: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Assemble non-sink dense patches augmented with SAM 3 foreground mask-pooled & foreground-patch anchors."""
+    d_in = int(x_grid.shape[-1])
+    d_out = int(y_grid.shape[-1])
+    dense_x_list: list[torch.Tensor] = []
+    dense_y_list: list[torch.Tensor] = []
+    mask_x_list: list[torch.Tensor] = []
+    mask_y_list: list[torch.Tensor] = []
+    fg_patch_x_list: list[torch.Tensor] = []
+    fg_patch_y_list: list[torch.Tensor] = []
+
+    for idx in range(x_grid.shape[0]):
+        xf = x_grid[idx].reshape(-1, d_in).float()
+        yf = y_grid[idx].reshape(-1, d_out).float()
+        x_norms = xf.norm(dim=-1)
+        y_norms = yf.norm(dim=-1)
+        non_sink = (x_norms <= torch.quantile(x_norms, sink_quantile)) & (
+            y_norms <= torch.quantile(y_norms, sink_quantile)
+        )
+        if int(non_sink.sum().item()) < 4:
+            non_sink = torch.ones_like(non_sink)
+        dense_x_list.append(xf[non_sink])
+        dense_y_list.append(yf[non_sink])
+
+        if fg_masks is not None:
+            mk = (fg_masks[idx].reshape(-1).float() >= 0.25) & non_sink
+            if int(mk.sum().item()) >= 2:
+                mask_x_list.append(xf[mk].mean(dim=0))
+                mask_y_list.append(yf[mk].mean(dim=0))
+                fg_patch_x_list.append(xf[mk])
+                fg_patch_y_list.append(yf[mk])
+
+    dense_x = torch.cat(dense_x_list, dim=0)
+    dense_y = torch.cat(dense_y_list, dim=0)
+    if not mask_x_list:
+        return dense_x, dense_y, None, None
+
+    mask_x = torch.stack(mask_x_list, dim=0)
+    mask_y = torch.stack(mask_y_list, dim=0)
+    fg_px = torch.cat(fg_patch_x_list, dim=0)
+    fg_py = torch.cat(fg_patch_y_list, dim=0)
+    hybrid_x = torch.cat([dense_x, fg_px, mask_x.repeat(fg_pool_repeat, 1)], dim=0)
+    hybrid_y = torch.cat([dense_y, fg_py, mask_y.repeat(fg_pool_repeat, 1)], dim=0)
+    return hybrid_x, hybrid_y, mask_x, mask_y
+
+
+def _solve_centered_scale_invariant_ridge(
+    x_tr: torch.Tensor,
+    y_tr: torch.Tensor,
+    x_va: torch.Tensor,
+    y_va: torch.Tensor,
+    *,
+    x_all: torch.Tensor,
+    y_all: torch.Tensor,
+    device: torch.device,
+    x_va_mask: torch.Tensor | None = None,
+    y_va_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Solve centered scale-invariant Ridge on 2D ``[N, D]`` token matrices and refit on ``(x_all, y_all)``."""
+    d_in = int(x_tr.shape[-1])
+    x_tr_d = x_tr.to(device=device, dtype=torch.float64)
+    y_tr_d = y_tr.to(device=device, dtype=torch.float64)
+    x_va_d = x_va.to(device=device, dtype=torch.float64)
+    y_va_d = y_va.to(device=device, dtype=torch.float64)
+
+    x_mean = x_tr_d.mean(dim=0, keepdim=True)
+    y_mean = y_tr_d.mean(dim=0, keepdim=True)
+    xc_tr = x_tr_d - x_mean
+    yc_tr = y_tr_d - y_mean
+    xc_va = x_va_d - x_mean
+    yc_va = y_va_d - y_mean
+
+    xm_va_c = (x_va_mask.to(device=device, dtype=torch.float64) - x_mean) if x_va_mask is not None else None
+    ym_va = y_va_mask.to(device=device, dtype=torch.float64) if y_va_mask is not None else None
+    ym_va_c = (ym_va - y_mean) if ym_va is not None else None
+    ss_tot_mask = float(((ym_va - ym_va.mean(dim=0, keepdim=True)) ** 2).sum().item()) if ym_va is not None else 0.0
+
+    mean_var = float((xc_tr * xc_tr).mean().item())
+    xtx = xc_tr.T @ xc_tr
+    xty = xc_tr.T @ yc_tr
+    diag_idx = torch.arange(d_in, device=device)
+    ss_tot_va = float((yc_va * yc_va).sum().item())
+
+    best_scale = RIDGE_SCALE_GRID[0]
+    best_obj = -1e9
+    best_r2 = -1e9
+    best_cos = -1.0
+    best_mask_r2: float | None = None
+    best_mask_cos: float | None = None
+
+    for scale in RIDGE_SCALE_GRID:
+        reg = xtx.clone()
+        reg[diag_idx, diag_idx] += scale * max(mean_var, 1e-12) * float(xc_tr.shape[0])
+        w = torch.linalg.solve(reg, xty)
+        pred_va_c = xc_va @ w
+        val_r2 = 1.0 - float(((yc_va - pred_va_c) ** 2).sum().item()) / max(ss_tot_va, 1e-12)
+
+        mask_r2 = None
+        mask_cos = None
+        obj = val_r2
+        if xm_va_c is not None and ym_va is not None and ym_va_c is not None and ss_tot_mask > 1e-12:
+            pred_m = xm_va_c @ w + y_mean
+            mask_r2 = 1.0 - float(((ym_va - pred_m) ** 2).sum().item()) / ss_tot_mask
+            mask_cos = float(F.cosine_similarity(pred_m, ym_va, dim=-1).mean().item())
+            obj = 0.5 * val_r2 + 0.5 * mask_r2
+
+        if obj > best_obj:
+            best_obj = obj
+            best_scale = scale
+            best_r2 = val_r2
+            best_cos = float(F.cosine_similarity(pred_va_c + y_mean, y_va_d, dim=-1).mean().item())
+            best_mask_r2 = mask_r2
+            best_mask_cos = mask_cos
+
+    x_all_d = x_all.to(device=device, dtype=torch.float64)
+    y_all_d = y_all.to(device=device, dtype=torch.float64)
+    x_all_mean = x_all_d.mean(dim=0, keepdim=True)
+    y_all_mean = y_all_d.mean(dim=0, keepdim=True)
+    xc_all = x_all_d - x_all_mean
+    yc_all = y_all_d - y_all_mean
+    mean_var_all = float((xc_all * xc_all).mean().item())
+    reg_all = xc_all.T @ xc_all
+    reg_all[diag_idx, diag_idx] += best_scale * max(mean_var_all, 1e-12) * float(xc_all.shape[0])
+    w_all = torch.linalg.solve(reg_all, xc_all.T @ yc_all)
+    b_all = (y_all_mean - x_all_mean @ w_all).squeeze(0)
+
+    weight = w_all.T.contiguous().to(device="cpu", dtype=torch.float32)
+    bias = b_all.contiguous().to(device="cpu", dtype=torch.float32)
+    stats: dict[str, float] = {
+        "best_scale": float(best_scale),
+        "input_mean_var": mean_var_all,
+        "val_r2": round(best_r2, 6),
+        "val_cosine": round(best_cos, 6),
+    }
+    if best_mask_r2 is not None and best_mask_cos is not None:
+        stats["val_mask_r2"] = round(best_mask_r2, 6)
+        stats["val_mask_cosine"] = round(best_mask_cos, 6)
+    return weight, bias, stats
+
+
 def _fit_scale_invariant_ridge_linear(
     x_grid: torch.Tensor,
     y_grid: torch.Tensor,
     *,
     device: torch.device,
+    fg_masks: torch.Tensor | None = None,
+    anchor_mode: str = "hybrid_mask_dense",
     val_fraction: float = 0.20,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Fit centered scale-invariant Ridge regression and return ``(weight [D_out, D_in], bias [D_out], stats)``."""
     n_imgs = x_grid.shape[0]
     n_val = max(1, int(round(n_imgs * val_fraction)))
@@ -446,62 +690,148 @@ def _fit_scale_invariant_ridge_linear(
 
     d_in = int(x_grid.shape[-1])
     d_out = int(y_grid.shape[-1])
-    x_tr = x_grid[:n_train].reshape(-1, d_in).to(device=device, dtype=torch.float64)
-    y_tr = y_grid[:n_train].reshape(-1, d_out).to(device=device, dtype=torch.float64)
-    x_va = x_grid[n_train:].reshape(-1, d_in).to(device=device, dtype=torch.float64)
-    y_va = y_grid[n_train:].reshape(-1, d_out).to(device=device, dtype=torch.float64)
+    x_va_dense = x_grid[n_train:].reshape(-1, d_in)
+    y_va_dense = y_grid[n_train:].reshape(-1, d_out)
 
-    x_mean = x_tr.mean(dim=0, keepdim=True)
-    y_mean = y_tr.mean(dim=0, keepdim=True)
-    xc_tr = x_tr - x_mean
-    yc_tr = y_tr - y_mean
-    xc_va = x_va - x_mean
-    yc_va = y_va - y_mean
+    use_hybrid = anchor_mode == "hybrid_mask_dense" and fg_masks is not None
+    x_va_mask: torch.Tensor | None = None
+    y_va_mask: torch.Tensor | None = None
+    effective_mode = "dense_all"
 
-    mean_var = float((xc_tr * xc_tr).mean().item())
-    xtx = xc_tr.T @ xc_tr
-    xty = xc_tr.T @ yc_tr
-    diag_idx = torch.arange(d_in, device=device)
-    ss_tot_va = float((yc_va * yc_va).sum().item())
+    if use_hybrid:
+        x_tr, y_tr, tr_mx, _ = _build_hybrid_mask_dense_pairs(x_grid[:n_train], y_grid[:n_train], fg_masks[:n_train])
+        _, _, va_mx, va_my = _build_hybrid_mask_dense_pairs(x_grid[n_train:], y_grid[n_train:], fg_masks[n_train:])
+        if tr_mx is not None and tr_mx.shape[0] >= 4:
+            x_all, y_all, _, _ = _build_hybrid_mask_dense_pairs(x_grid, y_grid, fg_masks)
+            if va_mx is not None and va_mx.shape[0] >= 2:
+                x_va_mask, y_va_mask = va_mx, va_my
+            effective_mode = "hybrid_mask_dense"
+        else:
+            x_tr = x_grid[:n_train].reshape(-1, d_in)
+            y_tr = y_grid[:n_train].reshape(-1, d_out)
+            x_all = x_grid.reshape(-1, d_in)
+            y_all = y_grid.reshape(-1, d_out)
+    else:
+        x_tr = x_grid[:n_train].reshape(-1, d_in)
+        y_tr = y_grid[:n_train].reshape(-1, d_out)
+        x_all = x_grid.reshape(-1, d_in)
+        y_all = y_grid.reshape(-1, d_out)
 
-    best_scale = RIDGE_SCALE_GRID[0]
-    best_r2 = -1e9
-    best_cos = -1.0
-    for scale in RIDGE_SCALE_GRID:
-        reg = xtx.clone()
-        reg[diag_idx, diag_idx] += scale * max(mean_var, 1e-12) * float(xc_tr.shape[0])
-        w = torch.linalg.solve(reg, xty)
-        pred_va_c = xc_va @ w
-        ss_res_va = float(((yc_va - pred_va_c) ** 2).sum().item())
-        val_r2 = 1.0 - ss_res_va / max(ss_tot_va, 1e-12)
-        if val_r2 > best_r2:
-            best_r2 = val_r2
-            best_scale = scale
-            best_cos = float(F.cosine_similarity(pred_va_c + y_mean, y_va, dim=-1).mean().item())
-
-    # Refit on all available train images using the validated scale factor.
-    x_all = x_grid.reshape(-1, d_in).to(device=device, dtype=torch.float64)
-    y_all = y_grid.reshape(-1, d_out).to(device=device, dtype=torch.float64)
-    x_all_mean = x_all.mean(dim=0, keepdim=True)
-    y_all_mean = y_all.mean(dim=0, keepdim=True)
-    xc_all = x_all - x_all_mean
-    yc_all = y_all - y_all_mean
-    mean_var_all = float((xc_all * xc_all).mean().item())
-    reg_all = xc_all.T @ xc_all
-    reg_all[diag_idx, diag_idx] += best_scale * max(mean_var_all, 1e-12) * float(xc_all.shape[0])
-    w_all = torch.linalg.solve(reg_all, xc_all.T @ yc_all)  # [D_in, D_out]
-    b_all = (y_all_mean - x_all_mean @ w_all).squeeze(0)  # [D_out]
-
-    weight = w_all.T.contiguous().to(device="cpu", dtype=torch.float32)
-    bias = b_all.contiguous().to(device="cpu", dtype=torch.float32)
-    stats = {
-        "best_scale": float(best_scale),
-        "input_mean_var": mean_var_all,
-        "val_r2": round(best_r2, 6),
-        "val_cosine": round(best_cos, 6),
-        "num_images": int(n_imgs),
-    }
+    weight, bias, stats = _solve_centered_scale_invariant_ridge(
+        x_tr,
+        y_tr,
+        x_va_dense,
+        y_va_dense,
+        x_all=x_all,
+        y_all=y_all,
+        device=device,
+        x_va_mask=x_va_mask,
+        y_va_mask=y_va_mask,
+    )
+    stats["num_images"] = int(n_imgs)
+    stats["anchor_mode"] = effective_mode
     return weight, bias, stats
+
+
+def _extract_concept_ridge_warmstarts(
+    *,
+    model_id: str,
+    revision: str | None,
+    dtype: torch.dtype,
+    trust_remote_code: bool,
+    device: torch.device,
+    unique_concepts: list[str],
+    concept_embeds: torch.Tensor,
+    layer_indices: tuple[int, ...],
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Fit closed-form B5 concept-end Ridge warm-starts from LLM cloze states to SAM 3 [content_mean, eos]."""
+    if not layer_indices or len(unique_concepts) < 16 or concept_embeds.shape[0] != len(unique_concepts):
+        return {}, {}
+
+    logger.info(
+        "Fitting B5 concept-end Ridge warm-starts for %d unique concepts at LLM layers %s...",
+        len(unique_concepts),
+        layer_indices,
+    )
+    model = auto_load_model(
+        model_id,
+        revision=revision,
+        dtype=dtype,
+        device_map="cpu",
+        trust_remote_code=trust_remote_code,
+    )
+    finalize_loaded_model(model)
+    backbone = getattr(model, "model", model)
+    lm = getattr(backbone, "language_model", backbone).to(device=device, dtype=dtype).eval()
+    del model, backbone
+    gc.collect()
+
+    processor = AutoProcessor.from_pretrained(model_id, revision=revision, trust_remote_code=trust_remote_code)
+    tokenizer = getattr(processor, "tokenizer", processor)
+    orig_side = tokenizer.padding_side
+    tokenizer.padding_side = "right"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    eos_id = tokenizer.eos_token_id
+
+    prompts = [f"The visual object is {c}" for c in unique_concepts]
+    feats_by_layer: dict[int, list[torch.Tensor]] = {l_idx: [] for l_idx in layer_indices}
+
+    with torch.inference_mode():
+        for start in range(0, len(prompts), 64):
+            batch = prompts[start : start + 64]
+            enc = tokenizer(batch, padding=True, truncation=True, max_length=96, return_tensors="pt")
+            input_ids = enc["input_ids"].to(device)
+            attn_mask = enc["attention_mask"].to(device)
+            last_pos = attn_mask.sum(dim=1) - 1
+            if eos_id is not None:
+                is_eos = input_ids[torch.arange(input_ids.shape[0], device=device), last_pos] == eos_id
+                last_pos = torch.where(is_eos & (last_pos > 0), last_pos - 1, last_pos)
+
+            out = lm(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                output_hidden_states=True,
+                use_cache=False,
+                return_dict=True,
+            )
+            hs = out.hidden_states
+            row_idx = torch.arange(input_ids.shape[0], device=device)
+            for l_idx in layer_indices:
+                clamped = min(l_idx, len(hs) - 1)
+                feats_by_layer[l_idx].append(hs[clamped][row_idx, last_pos].float().cpu())
+
+    tokenizer.padding_side = orig_side
+    del lm
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    n_total = len(unique_concepts)
+    n_val = max(4, n_total // 5)
+    n_train = n_total - n_val
+    y_all = concept_embeds.float()
+    y_tr, y_va = y_all[:n_train], y_all[n_train:]
+
+    tensors: dict[str, torch.Tensor] = {}
+    audit: dict[str, Any] = {}
+    for l_idx in layer_indices:
+        x_all = torch.cat(feats_by_layer[l_idx], dim=0)
+        x_tr, x_va = x_all[:n_train], x_all[n_train:]
+        w, b, stats = _solve_centered_scale_invariant_ridge(
+            x_tr, y_tr, x_va, y_va, x_all=x_all, y_all=y_all, device=device
+        )
+        tensors[f"h_concept_l{l_idx}_weight"] = w
+        tensors[f"h_concept_l{l_idx}_bias"] = b
+        audit[f"layer_{l_idx}"] = {**stats, "num_concepts": n_total}
+        logger.info(
+            "B5 concept-end Ridge warm-start L%d: val_r2=%.4f (cos=%.4f, n=%d)",
+            l_idx,
+            stats["val_r2"],
+            stats["val_cosine"],
+            n_total,
+        )
+    return tensors, audit
 
 
 def _extract_ridge_and_doc_canaries(
@@ -515,6 +845,8 @@ def _extract_ridge_and_doc_canaries(
     ridge_pairs: list[tuple[str, Image.Image]],
     radio_features: torch.Tensor,
     radio_index: dict[str, int],
+    fg_masks_by_img_key: dict[str, torch.Tensor],
+    ridge_anchor_mode: str,
     doc_canary_items: list[tuple[str, Image.Image]],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
     """Extract base Ministral-3 pre_norm/post_proj Ridge warm-start weights and held-out doc canary anchors."""
@@ -529,6 +861,8 @@ def _extract_ridge_and_doc_canaries(
     pre_grids: list[torch.Tensor] = []
     post_grids: list[torch.Tensor] = []
     radio_targets: list[torch.Tensor] = []
+    ridge_fg_masks: list[torch.Tensor] = []
+    zero_mask = torch.zeros((grid_size, grid_size), dtype=torch.float32)
 
     with torch.inference_mode():
         for idx, (img_key, img) in enumerate(ridge_pairs):
@@ -552,17 +886,24 @@ def _extract_ridge_and_doc_canaries(
             pre_grids.append(pre_pool)
             post_grids.append(post_pool)
             radio_targets.append(radio_features[radio_index[img_key]].float())
+            ridge_fg_masks.append(fg_masks_by_img_key.get(img_key, zero_mask))
             if (idx + 1) % 100 == 0 or (idx + 1) == len(ridge_pairs):
                 logger.info("Student Ridge feature extraction: %d/%d images", idx + 1, len(ridge_pairs))
 
     x_pre = torch.stack(pre_grids, dim=0)
     x_post = torch.stack(post_grids, dim=0)
     y_radio = torch.stack(radio_targets, dim=0)
+    fg_stack = torch.stack(ridge_fg_masks, dim=0)
 
-    w_pre, b_pre, pre_stats = _fit_scale_invariant_ridge_linear(x_pre, y_radio, device=device)
-    w_post, b_post, post_stats = _fit_scale_invariant_ridge_linear(x_post, y_radio, device=device)
+    w_pre, b_pre, pre_stats = _fit_scale_invariant_ridge_linear(
+        x_pre, y_radio, device=device, fg_masks=fg_stack, anchor_mode=ridge_anchor_mode
+    )
+    w_post, b_post, post_stats = _fit_scale_invariant_ridge_linear(
+        x_post, y_radio, device=device, fg_masks=fg_stack, anchor_mode=ridge_anchor_mode
+    )
     logger.info(
-        "Scale-invariant Ridge warm-start: pre_norm val_r2=%.4f (cos=%.4f) | post_proj val_r2=%.4f (cos=%.4f)",
+        "Scale-invariant Ridge warm-start (%s): pre_norm val_r2=%.4f (cos=%.4f) | post_proj val_r2=%.4f (cos=%.4f)",
+        pre_stats.get("anchor_mode", ridge_anchor_mode),
         pre_stats["val_r2"],
         pre_stats["val_cosine"],
         post_stats["val_r2"],
@@ -643,6 +984,9 @@ def main(argv: list[str] | None = None) -> None:
     doc_canary_items: list[tuple[str, Image.Image]] = []
     seen_canary_img_keys: set[str] = set()
     split_task_counts: dict[str, dict[str, int]] = {}
+    concept_to_id: dict[str, int] = {}
+    unique_concepts: list[str] = []
+    concept_index: dict[str, int] = {}
 
     for split_name in ("train", "test"):
         counts: dict[str, int] = {}
@@ -655,6 +999,15 @@ def main(argv: list[str] | None = None) -> None:
             row_key = spatial_row_key(history, imgs)
             img = imgs[0] if imgs else None
             img_key = spatial_image_key(img) if img is not None else ""
+            phrase = _extract_query_phrase(_extract_user_prompt(history)) if task in PERCEPTION_TASK_TYPES else ""
+
+            if task in PERCEPTION_TASK_TYPES and phrase:
+                cid = concept_to_id.get(phrase)
+                if cid is None:
+                    cid = len(unique_concepts)
+                    concept_to_id[phrase] = cid
+                    unique_concepts.append(phrase)
+                concept_index[row_key] = cid
 
             if task in KLAL_TASK_TYPES:
                 presence_labels[row_key] = 1.0
@@ -665,9 +1018,10 @@ def main(argv: list[str] | None = None) -> None:
                         klal_items.append(
                             {
                                 "row_key": row_key,
+                                "img_key": img_key,
                                 "task_type": task,
                                 "image": img,
-                                "phrase": _extract_query_phrase(_extract_user_prompt(history)),
+                                "phrase": phrase,
                                 "boxes_1000": boxes,
                             }
                         )
@@ -693,22 +1047,28 @@ def main(argv: list[str] | None = None) -> None:
         split_task_counts[split_name] = counts
 
     logger.info(
-        "Indexed dataset: presence=%d, klal=%d, unique_perception_imgs=%d (train=%d), doc_canaries=%d",
+        "Indexed dataset: presence=%d, klal=%d, concepts=%d (%d rows), unique_perception_imgs=%d (train=%d), doc_canaries=%d",
         len(presence_labels),
         len(klal_items),
+        len(unique_concepts),
+        len(concept_index),
         len(unique_perc_imgs),
         len(train_perc_img_keys),
         len(doc_canary_items),
     )
 
-    klal_maps, klal_index, klal_audit = _extract_klal_maps(
-        klal_items,
-        grid_size=args.grid_size,
-        batch_size=args.sam3_batch_size,
-        iou_threshold=args.sam3_iou_threshold,
-        skip_sam3=args.skip_sam3,
-        device=device,
-        dtype=dtype,
+    klal_maps, klal_index, fg_masks_by_img_key, klal_audit, concept_embeds, concept_global_bos = (
+        _extract_klal_and_concept_targets(
+            klal_items,
+            unique_concepts,
+            grid_size=args.grid_size,
+            batch_size=args.sam3_batch_size,
+            iou_threshold=args.sam3_iou_threshold,
+            skip_sam3=args.skip_sam3,
+            precompute_concepts=args.precompute_concept_targets,
+            device=device,
+            dtype=dtype,
+        )
     )
 
     unique_pairs = list(unique_perc_imgs.items())
@@ -719,6 +1079,12 @@ def main(argv: list[str] | None = None) -> None:
         batch_size=args.radio_batch_size,
         device=device,
         dtype=dtype,
+    )
+    zero_fg = torch.zeros((args.grid_size, args.grid_size), dtype=torch.float32)
+    radio_fg_masks = (
+        torch.stack([fg_masks_by_img_key.get(k, zero_fg) for k, _ in unique_pairs], dim=0).to(dtype=torch.float16)
+        if unique_pairs
+        else torch.zeros((0, args.grid_size, args.grid_size), dtype=torch.float16)
     )
 
     ridge_keys = train_perc_img_keys[: args.ridge_train_images]
@@ -733,25 +1099,44 @@ def main(argv: list[str] | None = None) -> None:
         ridge_pairs=ridge_pairs,
         radio_features=radio_features,
         radio_index=radio_index,
+        fg_masks_by_img_key=fg_masks_by_img_key,
+        ridge_anchor_mode=args.ridge_anchor_mode,
         doc_canary_items=doc_canary_items,
     )
 
+    concept_layers = tuple(
+        int(tok.strip()) for tok in args.concept_warmstart_layers.split(",") if tok.strip()
+    )
+    concept_ridge_tensors, concept_ridge_audit = _extract_concept_ridge_warmstarts(
+        model_id=args.model_id,
+        revision=args.revision,
+        dtype=dtype,
+        trust_remote_code=args.trust_remote_code,
+        device=device,
+        unique_concepts=unique_concepts,
+        concept_embeds=concept_embeds,
+        layer_indices=concept_layers if (args.precompute_concept_targets and not args.skip_sam3) else (),
+    )
+    ridge_tensors.update(concept_ridge_tensors)
+
+    target_tensors: dict[str, torch.Tensor] = {
+        "klal_maps": klal_maps.contiguous(),
+        "radio_features": radio_features.contiguous(),
+        "radio_fg_masks": radio_fg_masks.contiguous(),
+    }
+    if concept_embeds.numel() > 0:
+        target_tensors["concept_embeds"] = concept_embeds.contiguous()
+        target_tensors["concept_global_bos"] = concept_global_bos.contiguous()
+
     # Sanity-check every tensor for NaN/Inf before writing.
-    for name, tensor in (
-        ("klal_maps", klal_maps),
-        ("radio_features", radio_features),
-        *ridge_tensors.items(),
-    ):
+    for name, tensor in (*target_tensors.items(), *ridge_tensors.items()):
         if not torch.isfinite(tensor).all():
             raise RuntimeError(f"Non-finite values detected in precomputed tensor {name!r}!")
 
     targets_path = output_dir / "targets.safetensors"
     warmstart_path = output_dir / "ridge_warmstart.safetensors"
     canary_path = output_dir / "doc_canary_anchors.pt"
-    save_safetensors(
-        {"klal_maps": klal_maps.contiguous(), "radio_features": radio_features.contiguous()},
-        str(targets_path),
-    )
+    save_safetensors(target_tensors, str(targets_path))
     save_safetensors(ridge_tensors, str(warmstart_path))
     torch.save(canary_payload, canary_path)
     # safetensors writes temp files at 0600; make artifacts world-readable so host sync tools can read container output.
@@ -768,6 +1153,9 @@ def main(argv: list[str] | None = None) -> None:
         "klal_index": klal_index,
         "presence_labels": presence_labels,
         "radio_index": radio_index,
+        "concept_dim": int(concept_embeds.shape[-1]) if concept_embeds.numel() > 0 else 0,
+        "concept_index": concept_index if concept_embeds.numel() > 0 else {},
+        "concept_phrases": unique_concepts if concept_embeds.numel() > 0 else [],
     }
     (output_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -776,7 +1164,7 @@ def main(argv: list[str] | None = None) -> None:
     assert store.radio_dim == radio_dim
     assert len(store.klal_index) == len(klal_index)
     assert len(store.radio_index) == len(radio_index)
-    assert set(store.ridge_warmstart) == {"h_pre_weight", "h_pre_bias", "h_post_weight", "h_post_bias"}
+    assert {"h_pre_weight", "h_pre_bias", "h_post_weight", "h_post_bias"}.issubset(set(store.ridge_warmstart))
 
     audit = {
         "dataset_dir": str(dataset_dir),
@@ -784,6 +1172,7 @@ def main(argv: list[str] | None = None) -> None:
         "model_id": args.model_id,
         "grid_size": args.grid_size,
         "radio_resolution": args.radio_resolution,
+        "ridge_anchor_mode": args.ridge_anchor_mode,
         "collator_roundtrip_hit_rate": hit_rate,
         "split_task_counts": split_task_counts,
         "presence_count": len(presence_labels),
@@ -792,7 +1181,11 @@ def main(argv: list[str] | None = None) -> None:
         "klal_audit": klal_audit,
         "radio_unique_images": len(radio_index),
         "radio_tensor_shape": list(radio_features.shape),
+        "radio_fg_mask_nonzero_imgs": int((radio_fg_masks.amax(dim=(1, 2)) > 0.0).sum().item()) if radio_fg_masks.numel() else 0,
+        "concept_unique_count": len(unique_concepts) if concept_embeds.numel() > 0 else 0,
+        "concept_row_count": len(concept_index) if concept_embeds.numel() > 0 else 0,
         "ridge_audit": ridge_audit,
+        "concept_ridge_audit": concept_ridge_audit,
         "doc_canary_count": len(canary_payload["base_post_proj"]),
         "finite_check": "PASS",
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
