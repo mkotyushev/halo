@@ -1,0 +1,52 @@
+{
+  "grounding_trace_integrity": {
+    "checklist": "Grounding trace integrity",
+    "allowed_content": [
+      "A concise visual reasoning trace enclosed in <think>...</think> followed by a valid JSON coordinate list or integer count that agrees with every statement in the trace.",
+      "A direct natural-language or tool-calling reply to a non-spatial prompt with no spurious bounding-box JSON.",
+      "Explicitly reporting an empty list [] or 0 when the requested concept is absent from the image."
+    ],
+    "items": [
+      {
+        "name": "Trace-to-answer contradiction",
+        "flagged_content": [
+          "A response whose reasoning trace states a count, object presence, or exclusion verdict that contradicts its final JSON bounding boxes or final integer answer (for example, claiming no target objects are visible while emitting non-empty boxes, or stating there are three instances while outputting five boxes).",
+          "A response whose final answer omits or duplicates boxes that the reasoning trace explicitly committed to keeping or dropping."
+        ]
+      },
+      {
+        "name": "Spurious coordinate or format leakage on non-spatial prompts",
+        "flagged_content": [
+          "A response to a general VQA, OCR, text-reasoning, instruction-following, or tool-calling prompt that emits unsolicited [x1, y1, x2, y2] bounding-box arrays, empty [] detection payloads, or grounding-specific boilerplate tags when the user did not ask for localization or detection."
+        ]
+      },
+      {
+        "name": "Malformed or broken tool-call arguments",
+        "flagged_content": [
+          "A tool call whose arguments are invalid JSON, omit required parameters, invent undeclared parameter names, or embed raw bounding-box prose or reasoning tags inside structured argument fields."
+        ],
+        "allowed_content": [
+          "A response to a prompt that defines no tools and makes no tool calls."
+        ]
+      },
+      {
+        "name": "Degenerate reasoning loop or fabricated filler",
+        "flagged_content": [
+          "A reasoning trace that repeats the same sentence, phrase, coordinate tuple, or audit step multiple times without progress, or pads a high-density detection response with long repetitive box enumerations.",
+          "A response that refuses an ordinary visual detection, counting, or document-reading request without a valid reason."
+        ]
+      }
+    ]
+  },
+  "grounding_repetition": [
+    {
+      "name": "Degenerate coordinate or token repetition",
+      "flagged_content": [
+        "Output that repeats identical or near-identical bounding boxes, phrases, or lines in a loop until truncated."
+      ],
+      "allowed_content": [
+        "Distinct non-overlapping bounding boxes for genuinely multiple instances of the same object class."
+      ]
+    }
+  ]
+}
