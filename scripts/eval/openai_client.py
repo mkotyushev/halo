@@ -156,7 +156,9 @@ class OpenAIEvalClient:
         self.allow_fallbacks = allow_fallbacks
         self.thinking_budget = thinking_budget if (thinking_budget and thinking_budget > 0) else None
         self.max_retries = max_retries
-        self._is_openrouter = "openrouter.ai" in (urlparse(self.api_base).hostname or "").lower()
+        host = (urlparse(self.api_base).hostname or "").lower()
+        self._is_openrouter = "openrouter.ai" in host
+        self._is_mistral = "mistral.ai" in host
         self._is_local = is_local_endpoint(self.api_base)
         if image_encoding == "auto":
             self.image_encoding = "png" if self._is_local else "jpeg"
@@ -227,11 +229,14 @@ class OpenAIEvalClient:
             "messages": messages,
             "max_tokens": max_new_tokens,
             "temperature": temperature,
-            "seed": seed,
         }
+        if not self._is_mistral:
+            req_kwargs["seed"] = seed
         if temperature > 0.0:
             req_kwargs["top_p"] = top_p
         extra_body = self._build_extra_body(answer_max_tokens=answer_max_tokens)
+        if self._is_mistral:
+            extra_body["random_seed"] = seed
         if extra_body:
             req_kwargs["extra_body"] = extra_body
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from PIL import Image
 
 from scripts.eval.openai_client import (
+    OpenAIEvalClient,
     PredictionResult,
     build_openai_messages,
     encode_pil_data_url,
@@ -131,10 +134,43 @@ def test_openai_multimodal_message_round_trip():
     assert infer_api_key_env("http://127.0.0.1:8000/v1") is None
     assert infer_api_key_env("https://openrouter.ai/api/v1") == "OPENROUTER_API_KEY"
     assert infer_api_key_env("https://api.tokenfactory.nebius.com/v1") == "NEBIUS_API_KEY"
+    assert infer_api_key_env("https://api.mistral.ai/v1") == "MISTRAL_API_KEY"
     assert PredictionResult(text="3").text == "3"
     assert extract_mcq_letter("The answer is: B") == "B"
     assert extract_mcq_letter("The correct option is: **C**", valid_letters="ABCDEFGHIJ") == "C"
     assert extract_mcq_letter("The answer is: A.") == "A"
+
+
+def test_mistral_client_uses_random_seed_in_extra_body(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MISTRAL_API_KEY", "dummy-key")
+    client = OpenAIEvalClient(
+        api_base="https://api.mistral.ai/v1",
+        model_id="mistral-small-2603",
+        thinking_policy=resolve_thinking_policy("mistral-small-2603", "off"),
+    )
+    captured: dict[str, object] = {}
+
+    def _fake_create(**kwargs: object):
+        captured.update(kwargs)
+        msg = SimpleNamespace(content="[]", model_extra={})
+        choice = SimpleNamespace(message=msg, finish_reason="stop")
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=2)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create)
+    item = EvalItem(task="rf_odv2_local", item_id="x1", prompt="Detect", images=[], target=[])
+    res = client.generate_one(
+        item,
+        system_prompt="Be concise.",
+        max_new_tokens=64,
+        answer_max_tokens=64,
+        temperature=0.0,
+        top_p=1.0,
+        seed=42,
+    )
+    assert res.text == "[]"
+    assert "seed" not in captured
+    assert captured["extra_body"] == {"random_seed": 42}
 
 
 if __name__ == "__main__":
