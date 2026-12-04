@@ -862,7 +862,7 @@ def _resolve_rf_odv2_parquet_path(dataset_source: str, *, rotated: bool = False)
 
 
 def _derive_rot35_sibling(rf_odv2_dataset: str | None) -> str | None:
-    """Infer the companion ``*_rot35.parquet`` path next to ``rf_odv2_dataset`` when available."""
+    """Infer the companion ``*_rot35.parquet`` path or Hub repo ID from ``rf_odv2_dataset`` when available."""
     if not rf_odv2_dataset:
         return None
     p = Path(rf_odv2_dataset)
@@ -872,6 +872,8 @@ def _derive_rot35_sibling(rf_odv2_dataset: str | None) -> str | None:
     if p.is_dir():
         hit = _resolve_rf_odv2_parquet_path(rf_odv2_dataset, rotated=True)
         return str(hit) if hit is not None else None
+    if not rf_odv2_dataset.endswith(".parquet") and "/" in rf_odv2_dataset:
+        return rf_odv2_dataset
     return None
 
 
@@ -880,7 +882,7 @@ def load_rf_odv2_local(
     limit: int,
     *,
     task_name: str = "rf_odv2_local",
-    split: str = "test",
+    split: str | None = None,
     max_image_side: int = RF_ODV2_DEFAULT_MAX_IMAGE_SIDE,
 ) -> list[EvalItem]:
     """Load frozen curated RF-ODv2 local benchmark (or 35-deg rotated control) from Parquet or HF Hub."""
@@ -891,7 +893,8 @@ def load_rf_odv2_local(
     elif dataset_source.endswith(".parquet"):
         raise FileNotFoundError(f"RF-ODv2 Parquet file not found: {dataset_source}")
     else:
-        ds = load_dataset(dataset_source, split=split)
+        resolved_split = split or ("rot35" if is_rot else "test")
+        ds = load_dataset(dataset_source, split=resolved_split)
         rows = [ds[i] for i in range(len(ds))]
 
     items: list[EvalItem] = []

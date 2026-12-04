@@ -499,5 +499,37 @@ def test_load_rf_odv2_local_parquet_and_dynamic_token_budget(tmp_path: Path):
     assert rot_items[0].metadata["source_image_id"] == "img_small"
 
 
+def test_load_rf_odv2_local_hub_resolves_test_and_rot35_splits(monkeypatch: pytest.MonkeyPatch):
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 480), color=(10, 20, 30)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+    seen: list[tuple[str, str]] = []
+
+    def _fake_load_dataset(repo_id: str, *, split: str):
+        seen.append((repo_id, split))
+        return [
+            {
+                "image_id": f"hub_{split}_0",
+                "source_image_id": "hub_test_0" if split == "rot35" else "",
+                "angle_deg": 35.0 if split == "rot35" else 0.0,
+                "image_bytes": img_bytes,
+                "width": 640,
+                "height": 480,
+                "domain": "transport_logistics_retail",
+                "task_id": "cars",
+                "task_classes_json": json.dumps(["car"]),
+                "annotations_json": json.dumps([{"ann_id": 1, "label": "car", "bbox_norm1000": [10, 10, 50, 50]}]),
+                "auto_stats_json": json.dumps({"count_bucket": "0-50", "axis_alignment": {"stress_axis_aligned": False}}),
+            }
+        ]
+
+    monkeypatch.setattr("scripts.eval.vision_benchmarks.load_dataset", _fake_load_dataset)
+    base_items = load_task_items("rf_odv2_local", rf_odv2_dataset="mkotyushev/rf-odv2-local")
+    rot_items = load_task_items("rf_odv2_local_rot35", rf_odv2_dataset="mkotyushev/rf-odv2-local")
+    assert seen == [("mkotyushev/rf-odv2-local", "test"), ("mkotyushev/rf-odv2-local", "rot35")]
+    assert len(base_items) == 1 and base_items[0].item_id == "hub_test_0"
+    assert len(rot_items) == 1 and rot_items[0].metadata["source_image_id"] == "hub_test_0"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
