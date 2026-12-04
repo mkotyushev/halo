@@ -15,7 +15,7 @@ from trl import SFTConfig
 
 from halo.callbacks.retention_canary import RetentionCanaryCallback
 from halo.config_validation import reject_non_default_args
-from halo.configs.distillation import SelfDistillScriptArguments
+from halo.configs.distillation import SelfDistillScriptArguments, parse_concept_aux_layers
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.self_distill import (
@@ -414,6 +414,9 @@ def main():
                 presence_aux_coef=args.presence_aux_coef,
                 vfm_pre_coef=args.vfm_pre_coef,
                 vfm_post_coef=args.vfm_post_coef,
+                vfm_fg_weight_alpha=args.vfm_fg_weight_alpha,
+                concept_aux_coef=args.concept_aux_coef,
+                concept_aux_layers=parse_concept_aux_layers(args.concept_aux_layers),
                 vis_anchor_coef=args.vis_anchor_coef,
                 aux_lr_scale=args.aux_lr_scale,
             ),

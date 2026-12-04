@@ -190,6 +190,8 @@ _EXPECTED = {
     },
     "SelfDistillScriptArguments": {
         "aux_lr_scale": "10.0",
+        "concept_aux_coef": "0.0",
+        "concept_aux_layers": "'12,24'",
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
         "klal_coef": "0.0",
@@ -203,6 +205,7 @@ _EXPECTED = {
         "spatial_targets_dir": "None",
         "spatial_task_type_field": "None",
         "stratify_eval_by_task_type": "False",
+        "vfm_fg_weight_alpha": "0.0",
         "vfm_post_coef": "0.0",
         "vfm_pre_coef": "0.0",
         "vis_anchor_coef": "0.0",
