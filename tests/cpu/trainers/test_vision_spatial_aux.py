@@ -593,3 +593,22 @@ def test_chunked_vs_full_logits_parity_with_vision_spatial_aux(tmp_path: Path):
     n_groups = len(opt1.param_groups)
     opt2 = t_chunk.create_optimizer()
     assert opt1 is opt2 and len(opt2.param_groups) == n_groups
+
+
+def test_run_vlm_processor_enables_do_pad_for_pixtral_mixed_aspect_ratios():
+    """Ministral-3 ships PixtralImageProcessor with do_pad=None; run_vlm_processor must pad mixed aspect ratios."""
+    from PIL import Image
+    from transformers import PixtralImageProcessor, PixtralProcessor
+
+    from halo.data.vlm_render import run_vlm_processor
+
+    img_proc = PixtralImageProcessor(do_pad=None, patch_size=14, size={"longest_edge": 224})
+    tok = _DummyTokenizer()
+    tok.add_special_tokens({"additional_special_tokens": ["[IMG]", "[IMG_BREAK]", "[IMG_END]"]})
+    proc = PixtralProcessor(image_processor=img_proc, tokenizer=tok, patch_size=14, spatial_merge_size=2)
+    img_wide = Image.new("RGB", (224, 112), color=(10, 20, 30))
+    img_tall = Image.new("RGB", (112, 224), color=(40, 50, 60))
+
+    batch = run_vlm_processor(proc, ["[IMG] hi", "[IMG] yo"], [[img_wide], [img_tall]], padding=True)
+    assert batch["pixel_values"].shape == (2, 3, 224, 224)
+    assert batch["image_sizes"].tolist() == [[112, 224], [224, 112]]
