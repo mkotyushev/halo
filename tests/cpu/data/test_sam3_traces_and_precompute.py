@@ -16,15 +16,18 @@ from scripts.before_training.build_sam3_traces import (
     FactSkeleton,
     build_deterministic_trace,
     compute_hungarian_diff,
-    main as build_traces_main,
     render_audit_overlay,
     verify_trace_output,
+)
+from scripts.before_training.build_sam3_traces import (
+    main as build_traces_main,
 )
 from scripts.before_training.create_whitecircle_policies import policy_specs
 from scripts.before_training.precompute_spatial_targets import (
     _extract_query_phrase,
     _fit_scale_invariant_ridge_linear,
 )
+from scripts.eval.vision_dedup import DEFAULT_TRAIN_SYSTEM_PROMPT, HALO_VLM_FEATURES, make_halo_row
 from tests.common.repo import REPO_ROOT
 
 
@@ -269,54 +272,64 @@ def test_build_sam3_traces_cli_dry_run_and_overlay(tmp_path: Path):
     assert max(overlay.size) == 512
 
     rows = [
-        {
-            "messages": [
-                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": 'Detect every "dog" in the image.'}]},
-                {"role": "assistant", "content": "[[100, 100, 400, 400]]"},
-            ],
-            "images": [img],
-            "answer": "[[100, 100, 400, 400]]",
-            "task_type": "detection",
-        },
-        {
-            "messages": [
-                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": 'Detect every "cat" in the image.'}]},
-                {"role": "assistant", "content": "[]"},
-            ],
-            "images": [img],
-            "answer": "[]",
-            "task_type": "abstention",
-        },
-        {
-            "messages": [
-                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "How many lamps are there in this image?"}]},
-                {"role": "assistant", "content": "3"},
-            ],
-            "images": [img],
-            "answer": "3",
-            "task_type": "counting",
-        },
-        {
-            "messages": [
-                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": 'Locate the region described as: "blue lamp".'}]},
-                {"role": "assistant", "content": "[200, 200, 500, 500]"},
-            ],
-            "images": [img],
-            "answer": "[200, 200, 500, 500]",
-            "task_type": "grounding",
-        },
-        {
-            "messages": [
-                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Transcribe the receipt."}]},
-                {"role": "assistant", "content": "Total: $5"},
-            ],
-            "images": [img],
-            "answer": "Total: $5",
-            "task_type": "ocr_doc",
-        },
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text='Detect every "dog" in the image.',
+            assistant_text="[[100, 100, 400, 400]]",
+            images=[img],
+            answer="[[100, 100, 400, 400]]",
+            solution="",
+            confidence=1.0,
+            source="unit_det",
+            task_type="detection",
+        ),
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text='Detect every "cat" in the image.',
+            assistant_text="[]",
+            images=[img],
+            answer="[]",
+            solution="",
+            confidence=1.0,
+            source="unit_abs",
+            task_type="abstention",
+        ),
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text="How many lamps are there in this image?",
+            assistant_text="3",
+            images=[img],
+            answer="3",
+            solution="",
+            confidence=1.0,
+            source="unit_cnt",
+            task_type="counting",
+        ),
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text='Locate the region described as: "blue lamp".',
+            assistant_text="[200, 200, 500, 500]",
+            images=[img],
+            answer="[200, 200, 500, 500]",
+            solution="",
+            confidence=1.0,
+            source="unit_gnd",
+            task_type="grounding",
+        ),
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text="Transcribe the receipt.",
+            assistant_text="Total: $5",
+            images=[img],
+            answer="Total: $5",
+            solution="",
+            confidence=1.0,
+            source="unit_ocr",
+            task_type="ocr_doc",
+        ),
     ]
     pq_path = tmp_path / "mini.parquet"
-    Dataset.from_list(rows).to_parquet(str(pq_path))
+    Dataset.from_list(rows, features=HALO_VLM_FEATURES).to_parquet(str(pq_path))
     out_dir = tmp_path / "out_traces"
 
     build_traces_main(
