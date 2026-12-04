@@ -288,9 +288,7 @@ def _extract_klal_maps(
                 imgs = [item["image"] for item in chunk]
                 phrases = [item["phrase"] for item in chunk]
                 target_sizes = [(img.size[1], img.size[0]) for img in imgs]
-                inputs = sam_processor(
-                    images=imgs, text=phrases, padding=True, truncation=True, return_tensors="pt"
-                ).to(device)
+                inputs = sam_processor(images=imgs, text=phrases, return_tensors="pt").to(device)
                 if "pixel_values" in inputs:
                     inputs["pixel_values"] = inputs["pixel_values"].to(dtype=dtype)
                 outputs = sam_model(**inputs)
