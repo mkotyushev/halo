@@ -15,7 +15,7 @@ import torch.nn as nn
 import torch.utils.checkpoint as cp
 from datasets import Dataset
 from safetensors.torch import save_file as save_safetensors
-from transformers import PretrainedConfig, PreTrainedTokenizerBase
+from transformers import PretrainedConfig, PreTrainedTokenizer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from trl import SFTConfig
 
@@ -60,7 +60,7 @@ class _TinyCompositeConfig(PretrainedConfig):
         self.image_token_index = IMAGE_TOKEN_ID
         self.hidden_size = LLM_DIM
         self.vocab_size = VOCAB_SIZE
-        super().__init__(**kwargs)
+        super().__init__(attn_implementation="eager", **kwargs)
 
     def get_text_config(self, decoder: bool = False):
         return self.text_config
@@ -194,8 +194,9 @@ class _TinyMistral3(nn.Module):
         return CausalLMOutputWithPast(logits=self.lm_head(out.last_hidden_state))
 
 
-class _DummyTokenizer(PreTrainedTokenizerBase):
+class _DummyTokenizer(PreTrainedTokenizer):
     def __init__(self):
+        self._vocab = {"<pad>": 0, "<unk>": 1, "</s>": 2}
         super().__init__(pad_token="<pad>", eos_token="</s>", unk_token="<unk>")
 
     @property
@@ -203,10 +204,13 @@ class _DummyTokenizer(PreTrainedTokenizerBase):
         return VOCAB_SIZE
 
     def get_vocab(self) -> dict[str, int]:
-        return {"<pad>": 0, "<unk>": 1, "</s>": 2}
+        return dict(self._vocab)
+
+    def _tokenize(self, text: str) -> list[str]:
+        return text.split()
 
     def _convert_token_to_id(self, token: str) -> int:
-        return self.get_vocab().get(token, 1)
+        return self._vocab.get(token, 1)
 
     def _convert_id_to_token(self, index: int) -> str:
         return {0: "<pad>", 1: "<unk>", 2: "</s>"}.get(index, f"tok_{index}")
