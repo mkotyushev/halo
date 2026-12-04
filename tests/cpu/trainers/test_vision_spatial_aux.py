@@ -15,7 +15,7 @@ import torch.nn as nn
 import torch.utils.checkpoint as cp
 from datasets import Dataset
 from safetensors.torch import save_file as save_safetensors
-from transformers import PretrainedConfig
+from transformers import PretrainedConfig, PreTrainedTokenizerBase
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from trl import SFTConfig
 
@@ -194,10 +194,25 @@ class _TinyMistral3(nn.Module):
         return CausalLMOutputWithPast(logits=self.lm_head(out.last_hidden_state))
 
 
-class _DummyTokenizer:
-    pad_token_id = 0
-    eos_token_id = 2
-    vocab_size = VOCAB_SIZE
+class _DummyTokenizer(PreTrainedTokenizerBase):
+    def __init__(self):
+        super().__init__(pad_token="<pad>", eos_token="</s>", unk_token="<unk>")
+
+    @property
+    def vocab_size(self) -> int:
+        return VOCAB_SIZE
+
+    def get_vocab(self) -> dict[str, int]:
+        return {"<pad>": 0, "<unk>": 1, "</s>": 2}
+
+    def _convert_token_to_id(self, token: str) -> int:
+        return self.get_vocab().get(token, 1)
+
+    def _convert_id_to_token(self, index: int) -> str:
+        return {0: "<pad>", 1: "<unk>", 2: "</s>"}.get(index, f"tok_{index}")
+
+    def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None):
+        return ()
 
 
 def _build_offline_store(tmp_path: Path) -> Path:
@@ -425,8 +440,10 @@ def test_config_and_parallelism_refusals(tmp_path: Path):
     aux = VisionSpatialAuxModule(
         model, VisionSpatialAuxConfig(spatial_targets_dir=str(store_dir), presence_aux_coef=0.1)
     )
+    tp_cfg = ParallelismConfig()
+    object.__setattr__(tp_cfg, "tp_size", 2)
     with pytest.raises(ValueError, match="unsupported parallelism axes"):
-        _make_trainer(tmp_path / "tp", model, aux=aux, parallelism_config=ParallelismConfig(tp_size=2))
+        _make_trainer(tmp_path / "tp", model, aux=aux, parallelism_config=tp_cfg)
 
 
 def test_stratified_eval_split_and_retention_canary_callback(tmp_path: Path):

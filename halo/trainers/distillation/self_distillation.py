@@ -302,8 +302,9 @@ class DistributedSelfDistillationTrainer(
         if ref_loss is not None:
             loss = loss + self.reference_kl_coef * ref_loss
             metrics["reference_kl"] = ref_loss.detach()
-        if self._vision_spatial_aux is not None:
-            aux_loss, aux_metrics = self._vision_spatial_aux.compute_losses(
+        aux = getattr(self, "_vision_spatial_aux", None)
+        if aux is not None:
+            aux_loss, aux_metrics = aux.compute_losses(
                 input_ids=model_inputs["input_ids"],
                 labels=labels,
                 image_sizes=model_inputs.get("image_sizes"),
@@ -322,7 +323,8 @@ class DistributedSelfDistillationTrainer(
     def _full_logits_losses(self, model, model_inputs, labels, teacher, real, confidence_weights, reuse):
         """``(student outputs, sft, opd or None, reference or None)`` from every model's full logits."""
         self._vision_record, self._vision_replay = reuse, False
-        capture = self._vision_spatial_aux.capture_student(model) if self._vision_spatial_aux is not None else contextlib.nullcontext()
+        aux = getattr(self, "_vision_spatial_aux", None)
+        capture = aux.capture_student(model) if aux is not None else contextlib.nullcontext()
         with capture:
             student_outputs = model(**model_inputs)
         self._vision_record = False
@@ -351,11 +353,7 @@ class DistributedSelfDistillationTrainer(
 
         ref_loss = None
         if self.reference_kl_coef > 0:
-            ref_capture = (
-                self._vision_spatial_aux.capture_reference(self._reference_model)
-                if self._vision_spatial_aux is not None
-                else contextlib.nullcontext()
-            )
+            ref_capture = aux.capture_reference(self._reference_model) if aux is not None else contextlib.nullcontext()
             with torch.no_grad(), ref_capture:
                 ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
             ref_loss = self._reference_loss(student_logits, ref_logits, labels)
@@ -385,11 +383,8 @@ class DistributedSelfDistillationTrainer(
 
         reference = None
         if modules.reference is not None:
-            ref_capture = (
-                self._vision_spatial_aux.capture_reference(self._reference_model)
-                if self._vision_spatial_aux is not None
-                else contextlib.nullcontext()
-            )
+            aux = getattr(self, "_vision_spatial_aux", None)
+            ref_capture = aux.capture_reference(self._reference_model) if aux is not None else contextlib.nullcontext()
             with torch.no_grad(), ref_capture:
                 hidden = modules.reference.backbone(**model_inputs).last_hidden_state
                 head = modules.reference.head.projector(self._reference_vocab_width)
@@ -449,7 +444,8 @@ class DistributedSelfDistillationTrainer(
         privileged teacher, holding those tensors for the backward's recompute."""
         backbone = self._resolve_chunked_loss_modules().student.backbone
         self._vision_record, self._vision_replay = reuse, False
-        capture = self._vision_spatial_aux.capture_student(model) if self._vision_spatial_aux is not None else contextlib.nullcontext()
+        aux = getattr(self, "_vision_spatial_aux", None)
+        capture = aux.capture_student(model) if aux is not None else contextlib.nullcontext()
         with capture:
             hidden = self._backbone_last_hidden_state(backbone, **model_inputs)
         self._vision_record = False
