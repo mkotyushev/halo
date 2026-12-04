@@ -52,6 +52,9 @@ class VisionSpatialAuxConfig:
     presence_aux_coef: float = 0.0
     vfm_pre_coef: float = 0.0
     vfm_post_coef: float = 0.0
+    vfm_fg_weight_alpha: float = 0.0
+    concept_aux_coef: float = 0.0
+    concept_aux_layers: tuple[int, ...] = (12, 24)
     vis_anchor_coef: float = 0.0
     aux_lr_scale: float = 10.0
 
@@ -59,12 +62,28 @@ class VisionSpatialAuxConfig:
     def enabled(self) -> bool:
         return any(
             coef > 0.0
-            for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef, self.vis_anchor_coef)
+            for coef in (
+                self.klal_coef,
+                self.presence_aux_coef,
+                self.vfm_pre_coef,
+                self.vfm_post_coef,
+                self.concept_aux_coef,
+                self.vis_anchor_coef,
+            )
         )
 
     @property
     def needs_offline_store(self) -> bool:
-        return any(coef > 0.0 for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef))
+        return any(
+            coef > 0.0
+            for coef in (
+                self.klal_coef,
+                self.presence_aux_coef,
+                self.vfm_pre_coef,
+                self.vfm_post_coef,
+                self.concept_aux_coef,
+            )
+        )
 
 
 class OfflineSpatialTargetStore:
@@ -88,9 +107,13 @@ class OfflineSpatialTargetStore:
         self.klal_index: dict[str, int] = {str(k): int(v) for k, v in manifest.get("klal_index", {}).items()}
         self.presence_labels: dict[str, float] = {str(k): float(v) for k, v in manifest.get("presence_labels", {}).items()}
         self.radio_index: dict[str, int] = {str(k): int(v) for k, v in manifest.get("radio_index", {}).items()}
+        self.concept_dim: int = int(manifest.get("concept_dim", 0))
+        self.concept_index: dict[str, int] = {str(k): int(v) for k, v in manifest.get("concept_index", {}).items()}
 
         self.klal_maps: torch.Tensor | None = tensors.get("klal_maps")
         self.radio_features: torch.Tensor | None = tensors.get("radio_features")
+        self.radio_fg_masks: torch.Tensor | None = tensors.get("radio_fg_masks")
+        self.concept_embeds: torch.Tensor | None = tensors.get("concept_embeds")
 
         warmstart_path = self.targets_dir / "ridge_warmstart.safetensors"
         self.ridge_warmstart: dict[str, torch.Tensor] = (
@@ -111,6 +134,18 @@ class OfflineSpatialTargetStore:
         if idx is None or self.radio_features is None:
             return None
         return self.radio_features[idx]
+
+    def get_radio_fg_mask(self, img_key: str) -> torch.Tensor | None:
+        idx = self.radio_index.get(img_key)
+        if idx is None or self.radio_fg_masks is None:
+            return None
+        return self.radio_fg_masks[idx]
+
+    def get_concept_embed(self, row_key: str) -> torch.Tensor | None:
+        idx = self.concept_index.get(row_key)
+        if idx is None or self.concept_embeds is None:
+            return None
+        return self.concept_embeds[idx]
 
 
 def _resolve_default_klal_layers(num_layers: int) -> tuple[int, ...]:
@@ -149,13 +184,24 @@ def _pool_spatial_bchw(grid_bchw: torch.Tensor, target_hw: tuple[int, int]) -> t
     return F.interpolate(grid_bchw, size=target_hw, mode="bilinear", align_corners=False)
 
 
-def _scale_invariant_vfm_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def _scale_invariant_vfm_loss(
+    pred: torch.Tensor, target: torch.Tensor, *, weights: torch.Tensor | None = None
+) -> torch.Tensor:
     """Bounded cosine + unit-normalized smooth-L1 distillation loss over ``[N, D]`` token features."""
     pred_f = pred.float()
     target_f = target.float()
-    cos_loss = (1.0 - F.cosine_similarity(pred_f, target_f, dim=-1)).mean()
-    l1_loss = F.smooth_l1_loss(F.normalize(pred_f, dim=-1), F.normalize(target_f, dim=-1))
-    return 0.5 * cos_loss + 0.5 * l1_loss
+    if weights is None:
+        cos_loss = (1.0 - F.cosine_similarity(pred_f, target_f, dim=-1)).mean()
+        l1_loss = F.smooth_l1_loss(F.normalize(pred_f, dim=-1), F.normalize(target_f, dim=-1))
+        return 0.5 * cos_loss + 0.5 * l1_loss
+    per_tok_cos = 1.0 - F.cosine_similarity(pred_f, target_f, dim=-1)
+    per_tok_l1 = F.smooth_l1_loss(
+        F.normalize(pred_f, dim=-1), F.normalize(target_f, dim=-1), reduction="none"
+    ).mean(dim=-1)
+    per_tok = 0.5 * per_tok_cos + 0.5 * per_tok_l1
+    w = weights.to(device=pred_f.device, dtype=torch.float32).reshape(-1)
+    w = w / w.mean().clamp_min(1e-6)
+    return (per_tok * w).mean()
 
 
 def _projector_anchor_loss(live: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
@@ -277,6 +323,32 @@ class VisionSpatialAuxModule(nn.Module):
         else:
             self.vfm_post_head = None
 
+        if config.concept_aux_coef > 0.0:
+            if self.store is None or self.store.concept_dim <= 0 or self.store.concept_embeds is None:
+                raise ValueError(
+                    "concept_aux_coef > 0 requires concept_dim > 0 and concept_embeds in spatial_targets_dir."
+                )
+            resolved_concept = tuple(sorted(set(config.concept_aux_layers)))
+            bad_concept = [depth for depth in resolved_concept if depth < 1 or depth > num_layers]
+            if not resolved_concept or bad_concept:
+                raise ValueError(
+                    f"concept_aux_layers {list(config.concept_aux_layers)} out of 1-based range [1, {num_layers}]."
+                )
+            self.concept_layers: tuple[int, ...] = resolved_concept
+            self.concept_heads = nn.ModuleDict(
+                {str(depth): nn.Linear(self.llm_hidden_size, self.store.concept_dim) for depth in resolved_concept}
+            )
+            for depth in resolved_concept:
+                _load_linear_warmstart(
+                    self.concept_heads[str(depth)],
+                    self.store.ridge_warmstart.get(f"h_concept_l{depth}_weight"),
+                    self.store.ridge_warmstart.get(f"h_concept_l{depth}_bias"),
+                    f"concept_heads.{depth}",
+                )
+        else:
+            self.concept_layers = ()
+            self.concept_heads = nn.ModuleDict()
+
         self._captured_last_hidden: torch.Tensor | None = None
         self._captured_layers: dict[int, torch.Tensor] = {}
         self._captured_pre_norm: torch.Tensor | None = None
@@ -324,10 +396,11 @@ class VisionSpatialAuxModule(nn.Module):
 
                 handles.append(norm_mod.register_forward_hook(_save_last_hidden))
 
-            if self.klal_layers:
+            hooked_layers = sorted(set(self.klal_layers) | {depth - 1 for depth in self.concept_layers})
+            if hooked_layers:
                 layers = decoder_layers(backbone_with_layers(base))
                 assert layers is not None
-                for layer_idx in self.klal_layers:
+                for layer_idx in hooked_layers:
 
                     def _make_layer_hook(idx: int):
                         def _save_layer(_mod, _inp, out):
@@ -416,6 +489,11 @@ class VisionSpatialAuxModule(nn.Module):
             )
             total = total + self.config.klal_coef * klal_loss
             metrics["klal_loss"] = klal_loss.detach()
+
+        if self.concept_layers:
+            concept_loss = self._compute_concept_loss(labels[:real_rows], row_keys, task_types, device)
+            total = total + self.config.concept_aux_coef * concept_loss
+            metrics["concept_loss"] = concept_loss.detach()
 
         row_spans = self._resolve_row_image_spans(input_ids[:real_rows], image_sizes)
 
@@ -553,6 +631,47 @@ class VisionSpatialAuxModule(nn.Module):
             return self._zero_for_module(self.klal_q_proj, device) + self._zero_for_module(self.klal_k_proj, device)
         return torch.stack(losses).mean()
 
+    def _compute_concept_loss(
+        self,
+        labels: torch.Tensor,
+        row_keys: Sequence[str],
+        task_types: Sequence[str],
+        device: torch.device,
+    ) -> torch.Tensor:
+        if self.store is None or not self._captured_layers:
+            return self._zero_for_module(self.concept_heads, device)
+
+        hit_positions: list[tuple[int, int]] = []
+        targets: list[torch.Tensor] = []
+        for row_idx, (row_key, task_type) in enumerate(zip(row_keys, task_types, strict=False)):
+            if task_type and task_type not in PERCEPTION_TASK_TYPES:
+                continue
+            target = self.store.get_concept_embed(row_key)
+            if target is None:
+                continue
+            sup_pos = (labels[row_idx] != LABEL_IGNORE_INDEX).nonzero(as_tuple=False).flatten()
+            if sup_pos.numel() == 0:
+                continue
+            prompt_pos = max(0, int(sup_pos[0].item()) - 1)
+            hit_positions.append((row_idx, prompt_pos))
+            targets.append(target)
+
+        if not hit_positions:
+            return self._zero_for_module(self.concept_heads, device)
+
+        tgt = torch.stack(targets, dim=0).to(device=device, dtype=torch.float32)
+        layer_losses: list[torch.Tensor] = []
+        for depth in self.concept_layers:
+            head = self.concept_heads[str(depth)]
+            h_l = self._captured_layers.get(depth - 1)
+            if h_l is None:
+                layer_losses.append(self._zero_for_module(head, device))
+                continue
+            vecs = torch.stack([h_l[row_idx, pos].float() for row_idx, pos in hit_positions], dim=0)
+            pred = head(vecs)
+            layer_losses.append(_scale_invariant_vfm_loss(pred, tgt))
+        return torch.stack(layer_losses).mean()
+
     def _resolve_row_image_spans(
         self, input_ids: torch.Tensor, image_sizes: torch.Tensor | None
     ) -> list[list[tuple[int, int, int, int, int, int]]]:
@@ -622,7 +741,14 @@ class VisionSpatialAuxModule(nn.Module):
             tokens = pooled.permute(0, 2, 3, 1).reshape(-1, flat.shape[-1])
             pred = head(tokens)
             tgt = target.to(device=device, dtype=torch.float32).reshape(-1, target.shape[-1])
-            losses.append(_scale_invariant_vfm_loss(pred, tgt))
+            weights: torch.Tensor | None = None
+            if self.config.vfm_fg_weight_alpha > 0.0:
+                fg_mask = self.store.get_radio_fg_mask(img_key)
+                if fg_mask is not None:
+                    fg_bchw = fg_mask.to(device=device, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+                    fg_resized = _pool_spatial_bchw(fg_bchw, (target.shape[0], target.shape[1])).reshape(-1).clamp(0.0, 1.0)
+                    weights = 1.0 + self.config.vfm_fg_weight_alpha * fg_resized
+            losses.append(_scale_invariant_vfm_loss(pred, tgt, weights=weights))
 
         if not losses:
             return self._zero_for_module(head, device)

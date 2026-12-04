@@ -31,7 +31,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 from trl import SFTConfig
 
 from halo.callbacks.retention_canary import RetentionCanaryCallback
-from halo.configs.distillation import SelfDistillScriptArguments
+from halo.configs.distillation import SelfDistillScriptArguments, parse_concept_aux_layers
 from halo.data.vlm_render import run_vlm_processor
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -243,7 +243,7 @@ class _DummyTokenizer(PreTrainedTokenizer):
         return ()
 
 
-def _build_offline_store(tmp_path: Path) -> Path:
+def _build_offline_store(tmp_path: Path, *, include_b5_and_fg: bool = False) -> Path:
     store_dir = tmp_path / "spatial_store"
     store_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(7)
@@ -251,17 +251,19 @@ def _build_offline_store(tmp_path: Path) -> Path:
     klal_maps[0, 1:3, 1:3] = 0.25
     klal_maps[1, 0:2, 2:4] = 0.25
     radio_feats = torch.randn(2, 4, 4, TEACHER_DIM, dtype=torch.float16)
-    save_safetensors({"klal_maps": klal_maps, "radio_features": radio_feats}, str(store_dir / "targets.safetensors"))
+    target_tensors: dict[str, torch.Tensor] = {"klal_maps": klal_maps, "radio_features": radio_feats}
 
     w_pre = torch.randn(TEACHER_DIM, VISION_DIM, dtype=torch.float32) * 0.1
     b_pre = torch.randn(TEACHER_DIM, dtype=torch.float32) * 0.05
     w_post = torch.randn(TEACHER_DIM, LLM_DIM, dtype=torch.float32) * 0.1
     b_post = torch.randn(TEACHER_DIM, dtype=torch.float32) * 0.05
-    save_safetensors(
-        {"h_pre_weight": w_pre, "h_pre_bias": b_pre, "h_post_weight": w_post, "h_post_bias": b_post},
-        str(store_dir / "ridge_warmstart.safetensors"),
-    )
-    manifest = {
+    ridge_tensors: dict[str, torch.Tensor] = {
+        "h_pre_weight": w_pre,
+        "h_pre_bias": b_pre,
+        "h_post_weight": w_post,
+        "h_post_bias": b_post,
+    }
+    manifest: dict[str, object] = {
         "radio_dim": TEACHER_DIM,
         "radio_grid_hw": [4, 4],
         "klal_grid_hw": [4, 4],
@@ -269,6 +271,22 @@ def _build_offline_store(tmp_path: Path) -> Path:
         "presence_labels": {"row_gnd": 1.0, "row_abs": 0.0},
         "radio_index": {"img_gnd": 0, "img_abs": 1},
     }
+    if include_b5_and_fg:
+        fg_masks = torch.zeros(2, 4, 4, dtype=torch.float16)
+        fg_masks[0, 1:3, 1:3] = 1.0
+        fg_masks[1, 0:2, 2:4] = 0.8
+        concept_dim = 10
+        concept_embeds = torch.randn(2, concept_dim, dtype=torch.float16)
+        target_tensors["radio_fg_masks"] = fg_masks
+        target_tensors["concept_embeds"] = concept_embeds
+        for depth in (1, 2, 3):
+            ridge_tensors[f"h_concept_l{depth}_weight"] = torch.randn(concept_dim, LLM_DIM, dtype=torch.float32) * 0.1
+            ridge_tensors[f"h_concept_l{depth}_bias"] = torch.randn(concept_dim, dtype=torch.float32) * 0.05
+        manifest["concept_dim"] = concept_dim
+        manifest["concept_index"] = {"row_gnd": 0, "row_det": 1}
+
+    save_safetensors(target_tensors, str(store_dir / "targets.safetensors"))
+    save_safetensors(ridge_tensors, str(store_dir / "ridge_warmstart.safetensors"))
     (store_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return store_dir
 
@@ -615,6 +633,145 @@ def test_run_vlm_processor_enables_do_pad_for_pixtral_mixed_aspect_ratios():
     batch = run_vlm_processor(proc, ["[IMG] hi", "[IMG] yo"], [[img_wide], [img_tall]], padding=True)
     assert batch["pixel_values"].shape == (2, 3, 224, 224)
     assert batch["image_sizes"].tolist() == [[112, 224], [224, 112]]
+
+
+def test_b5_concept_aux_and_fg_vfm_zero_parity_and_active_grads(tmp_path: Path):
+    """When concept_aux_coef=0 and vfm_fg_weight_alpha=0, loss is bit-identical to stock B2; when enabled, gradients
+    flow through hooked decoder depths and concept heads while keeping model.state_dict() completely clean."""
+    store_dir = _build_offline_store(tmp_path, include_b5_and_fg=True)
+    torch.manual_seed(17)
+    m_base = _TinyMistral3(use_checkpoint=True)
+    m_zero = copy.deepcopy(m_base)
+    m_b5 = copy.deepcopy(m_base)
+    ref = copy.deepcopy(m_base).eval()
+
+    base_cfg = VisionSpatialAuxConfig(
+        spatial_targets_dir=str(store_dir),
+        klal_coef=0.1,
+        klal_layers=(1, 2),
+        klal_proj_dim=8,
+        presence_aux_coef=0.1,
+        vfm_pre_coef=0.1,
+        vfm_post_coef=0.1,
+    )
+    zero_cfg = VisionSpatialAuxConfig(
+        spatial_targets_dir=str(store_dir),
+        klal_coef=0.1,
+        klal_layers=(1, 2),
+        klal_proj_dim=8,
+        presence_aux_coef=0.1,
+        vfm_pre_coef=0.1,
+        vfm_post_coef=0.1,
+        vfm_fg_weight_alpha=0.0,
+        concept_aux_coef=0.0,
+    )
+    torch.manual_seed(21)
+    aux_base = VisionSpatialAuxModule(m_base, base_cfg)
+    torch.manual_seed(21)
+    aux_zero = VisionSpatialAuxModule(m_zero, zero_cfg)
+
+    batch = _make_batch(include_image=True, task_types=("grounding", "ocr_doc"))
+    loss_base = _make_trainer(tmp_path / "base", m_base, ref, aux=aux_base).compute_loss(m_base, copy.deepcopy(batch))
+    loss_zero = _make_trainer(tmp_path / "zero", m_zero, ref, aux=aux_zero).compute_loss(m_zero, copy.deepcopy(batch))
+    assert torch.allclose(loss_base, loss_zero, atol=0.0, rtol=0.0)
+
+    # Enable B5 concept alignment at 1-based depths (1, 3) -> decoder layers[0] & layers[2] + fg-weighted VFM.
+    b5_cfg = VisionSpatialAuxConfig(
+        spatial_targets_dir=str(store_dir),
+        klal_coef=0.1,
+        klal_layers=(1, 2),
+        klal_proj_dim=8,
+        presence_aux_coef=0.1,
+        vfm_pre_coef=0.1,
+        vfm_post_coef=0.1,
+        vfm_fg_weight_alpha=2.0,
+        concept_aux_coef=0.15,
+        concept_aux_layers=(1, 3),
+    )
+    torch.manual_seed(21)
+    aux_b5 = VisionSpatialAuxModule(m_b5, b5_cfg)
+    assert aux_b5.concept_layers == (1, 3)
+    assert not any("concept_heads" in k for k in m_b5.state_dict())
+    assert float(aux_b5.concept_heads["1"].weight.detach().abs().sum()) > 0.0
+    assert float(aux_b5.concept_heads["3"].weight.detach().abs().sum()) > 0.0
+
+    t_b5 = _make_trainer(tmp_path / "b5", m_b5, ref, aux=aux_b5)
+    loss_b5 = t_b5.compute_loss(m_b5, copy.deepcopy(batch))
+    assert torch.isfinite(loss_b5)
+    assert not torch.allclose(loss_b5, loss_base)
+    loss_b5.backward()
+
+    # Depth 1 -> layers[0], depth 3 -> layers[2] must receive non-zero gradients, along with both concept heads.
+    assert m_b5.model.language_model.layers[0].fc1.weight.grad is not None
+    assert float(m_b5.model.language_model.layers[0].fc1.weight.grad.abs().sum()) > 0.0
+    assert m_b5.model.language_model.layers[2].fc1.weight.grad is not None
+    assert float(m_b5.model.language_model.layers[2].fc1.weight.grad.abs().sum()) > 0.0
+    for head_name, param in aux_b5.concept_heads.named_parameters():
+        assert param.grad is not None and float(param.grad.abs().sum()) > 0.0, f"Zero grad on concept head {head_name}"
+
+    stored = t_b5._stored_metrics["train"].flush()
+    assert "concept_loss" in stored and float(stored["concept_loss"]) > 0.0
+
+    # Isolate vfm_fg_weight_alpha > 0 alone (concept_aux_coef=0): must differ from uniform alpha=0 on non-uniform mask.
+    m_fg = copy.deepcopy(m_base)
+    fg_cfg = VisionSpatialAuxConfig(
+        spatial_targets_dir=str(store_dir),
+        klal_coef=0.1,
+        klal_layers=(1, 2),
+        klal_proj_dim=8,
+        presence_aux_coef=0.1,
+        vfm_pre_coef=0.1,
+        vfm_post_coef=0.1,
+        vfm_fg_weight_alpha=2.0,
+        concept_aux_coef=0.0,
+    )
+    torch.manual_seed(21)
+    aux_fg = VisionSpatialAuxModule(m_fg, fg_cfg)
+    loss_fg = _make_trainer(tmp_path / "fg", m_fg, ref, aux=aux_fg).compute_loss(m_fg, copy.deepcopy(batch))
+    assert torch.isfinite(loss_fg)
+    assert not torch.allclose(loss_fg, loss_base)
+
+    # Text-only micro-batch stays finite and logs concept_loss == 0.0 for rank-uniform WorldMetrics.
+    m_b5.zero_grad()
+    txt_loss = t_b5.compute_loss(m_b5, _make_batch(include_image=False))
+    assert torch.isfinite(txt_loss)
+    txt_loss.backward()
+    txt_stored = t_b5._stored_metrics["train"].flush()
+    assert "concept_loss" in txt_stored and float(txt_stored["concept_loss"]) == 0.0
+
+
+def test_b5_and_fg_weight_config_refusals(tmp_path: Path):
+    assert parse_concept_aux_layers("24, 12, 12") == (12, 24)
+    with pytest.raises(ValueError, match="1-based"):
+        parse_concept_aux_layers("0,12")
+    with pytest.raises(ValueError, match="non-integer"):
+        parse_concept_aux_layers("12,foo")
+    with pytest.raises(ValueError, match="concept_aux_layers"):
+        SelfDistillScriptArguments(sdpg_beta_base=0.0, concept_aux_layers="8,16")
+    with pytest.raises(ValueError, match="vfm_fg_weight_alpha"):
+        SelfDistillScriptArguments(sdpg_beta_base=0.0, vfm_fg_weight_alpha=2.0)
+    with pytest.raises(ValueError, match="spatial_targets_dir"):
+        SelfDistillScriptArguments(sdpg_beta_base=0.0, concept_aux_coef=0.15)
+
+    # Store without concept_embeds must fail loud when concept_aux_coef > 0.
+    plain_store = _build_offline_store(tmp_path / "plain", include_b5_and_fg=False)
+    with pytest.raises(ValueError, match="concept_embeds"):
+        VisionSpatialAuxModule(
+            _TinyMistral3(),
+            VisionSpatialAuxConfig(
+                spatial_targets_dir=str(plain_store), concept_aux_coef=0.15, concept_aux_layers=(1, 2)
+            ),
+        )
+
+    # Out-of-range 1-based layer depth must fail loud.
+    b5_store = _build_offline_store(tmp_path / "b5", include_b5_and_fg=True)
+    with pytest.raises(ValueError, match="out of 1-based range"):
+        VisionSpatialAuxModule(
+            _TinyMistral3(),
+            VisionSpatialAuxConfig(
+                spatial_targets_dir=str(b5_store), concept_aux_coef=0.15, concept_aux_layers=(1, 99)
+            ),
+        )
 
 
 if __name__ == "__main__":

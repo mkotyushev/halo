@@ -1,0 +1,54 @@
+# Phase 2 Kill Test Arm A1 (projector-unlock ablation): frozen vision_tower + unfrozen multi_modal_projector,
+# full-BF16 LLM SFT with frozen-base KL anchor (reference_kl_coef=0.05) on kill_test_5k (2 epochs, eff_bs=32).
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=1 scripts/training/distillation/self_distill.py examples/distillation/ministral3/self-distill-ministral3-8b-phase2-a1.yaml
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false
+use_peft: false
+
+# --- Dataset (Halo unified VLM save_to_disk DatasetDict: 4,750 train / 250 test) ---
+dataset: /outputs/kill_test_5k/hf_dataset
+conversation_field: messages
+images_field: images
+assistant_message_template: "[/INST]"
+
+# --- Freeze Vision Tower Only (Projector Unlocked) ---
+freeze_vision_tower: true
+freeze_projector: false
+
+# --- Self-Distillation Anchor + Chunked Loss ---
+sdpg_beta_base: 0.0
+reference_kl_coef: 0.05
+use_chunked_distillation_loss: true
+
+# --- Stratified Eval & Retention Canary ---
+spatial_task_type_field: task_type
+stratify_eval_by_task_type: true
+retention_canary_doc_anchors: /outputs/kill_test_5k_spatial_targets_v2/doc_canary_anchors.pt
+
+# --- Training (2 epochs @ eff_bs=32) ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 8
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 15
+num_train_epochs: 2
+max_length: 3072
+packing: false
+weight_decay: 0.01
+
+# --- Eval, Save & Logging ---
+output_dir: checkpoints/phase2-a1
+overwrite_output_dir: true
+eval_strategy: epoch
+save_strategy: epoch
+save_only_model: true
+logging_steps: 5
+logging_first_step: true
+enable_efficiency_metrics: true
+dataloader_num_workers: 4
+remove_unused_columns: false

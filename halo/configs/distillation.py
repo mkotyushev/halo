@@ -142,6 +142,27 @@ class SDPGArguments(ValidatedConfig):
             )
 
 
+def parse_concept_aux_layers(spec: str) -> tuple[int, ...]:
+    """Parse comma-separated 1-based decoder depth indices matching ``output_hidden_states[L]``."""
+    if not isinstance(spec, str):
+        raise ValueError(f"concept_aux_layers must be a comma-separated string of positive integers, got {spec!r}.")
+    parts = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError("concept_aux_layers must list at least one positive 1-based decoder layer depth.")
+    parsed: list[int] = []
+    for tok in parts:
+        try:
+            idx = int(tok)
+        except ValueError as err:
+            raise ValueError(
+                f"concept_aux_layers contains non-integer entry {tok!r}; expected comma-separated positive integers."
+            ) from err
+        if idx < 1:
+            raise ValueError(f"concept_aux_layers indices are 1-based (>= 1), got {idx}.")
+        parsed.append(idx)
+    return tuple(sorted(set(parsed)))
+
+
 @dataclass
 class VisionSpatialAuxArguments(ValidatedConfig):
     """Opt-in spatial auxiliary objectives, per-component LR scales, stratified eval and doc-drift canary for VLM
@@ -185,6 +206,26 @@ class VisionSpatialAuxArguments(ValidatedConfig):
         default=0.0,
         metadata={"help": "Weight for Dual-Tap Post-Norm C-RADIOv4-H distillation on post-projector output (0 = off)."},
     )
+    vfm_fg_weight_alpha: float = field(
+        default=0.0,
+        metadata={
+            "help": "Foreground patch emphasis for C-RADIOv4-H VFM distillation via unit-mean weights "
+            "1 + alpha * fg_mask from offline radio_fg_masks (0 = uniform)."
+        },
+    )
+    concept_aux_coef: float = field(
+        default=0.0,
+        metadata={
+            "help": "Weight for B5 SAM 3 concept-end alignment on prompt-closing LLM states at concept_aux_layers (0 = off)."
+        },
+    )
+    concept_aux_layers: str = field(
+        default="12,24",
+        metadata={
+            "help": "Comma-separated 1-based decoder depths (matching output_hidden_states[L] and "
+            "precompute_spatial_targets.py --concept_warmstart_layers) tapped by B5 concept-end heads."
+        },
+    )
     vis_anchor_coef: float = field(
         default=0.0,
         metadata={"help": "Weight for L_vis_anchor preserving frozen-base projector features on OCR/VQA rows (0 = off)."},
@@ -219,7 +260,14 @@ class VisionSpatialAuxArguments(ValidatedConfig):
     def vision_spatial_aux_enabled(self) -> bool:
         return any(
             coef > 0.0
-            for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef, self.vis_anchor_coef)
+            for coef in (
+                self.klal_coef,
+                self.presence_aux_coef,
+                self.vfm_pre_coef,
+                self.vfm_post_coef,
+                self.concept_aux_coef,
+                self.vis_anchor_coef,
+            )
         )
 
     def _validate_fields(self) -> None:
@@ -232,6 +280,8 @@ class VisionSpatialAuxArguments(ValidatedConfig):
             presence_aux_coef=self.presence_aux_coef,
             vfm_pre_coef=self.vfm_pre_coef,
             vfm_post_coef=self.vfm_post_coef,
+            vfm_fg_weight_alpha=self.vfm_fg_weight_alpha,
+            concept_aux_coef=self.concept_aux_coef,
             vis_anchor_coef=self.vis_anchor_coef,
         )
         require_finite(
@@ -242,17 +292,25 @@ class VisionSpatialAuxArguments(ValidatedConfig):
             aux_lr_scale=self.aux_lr_scale,
         )
         require_int(owner, ge=1, klal_proj_dim=self.klal_proj_dim)
+        parse_concept_aux_layers(self.concept_aux_layers)
         if self.klal_layers is not None and (
             not self.klal_layers or any(not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 for idx in self.klal_layers)
         ):
             raise ValueError(f"{owner}: klal_layers must be a non-empty list of non-negative integers.")
         needs_offline_store = any(
-            coef > 0.0 for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef)
+            coef > 0.0
+            for coef in (
+                self.klal_coef,
+                self.presence_aux_coef,
+                self.vfm_pre_coef,
+                self.vfm_post_coef,
+                self.concept_aux_coef,
+            )
         )
         if needs_offline_store and not self.spatial_targets_dir:
             raise ValueError(
                 f"{owner}: spatial_targets_dir is required when any of klal_coef, presence_aux_coef, "
-                "vfm_pre_coef or vfm_post_coef is > 0."
+                "vfm_pre_coef, vfm_post_coef or concept_aux_coef is > 0."
             )
         if self.klal_coef <= 0.0:
             reject_non_default_args(
@@ -260,6 +318,18 @@ class VisionSpatialAuxArguments(ValidatedConfig):
                 self,
                 "klal_layers",
                 "klal_proj_dim",
+            )
+        if self.concept_aux_coef <= 0.0:
+            reject_non_default_args(
+                "Self-distillation with concept_aux_coef == 0",
+                self,
+                "concept_aux_layers",
+            )
+        if self.vfm_pre_coef <= 0.0 and self.vfm_post_coef <= 0.0:
+            reject_non_default_args(
+                "Self-distillation with VFM distillation off",
+                self,
+                "vfm_fg_weight_alpha",
             )
         if not self.vision_spatial_aux_enabled:
             reject_non_default_args(
