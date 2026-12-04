@@ -54,13 +54,13 @@ class _TinyCompositeConfig(PretrainedConfig):
     model_type = "tiny_mistral3"
 
     def __init__(self, **kwargs):
-        super().__init__(**kwargs)
         self.text_config = _TinyTextConfig()
         self.vision_config = SimpleNamespace(hidden_size=VISION_DIM, patch_size=PATCH_SIZE)
         self.spatial_merge_size = MERGE_SIZE
         self.image_token_index = IMAGE_TOKEN_ID
         self.hidden_size = LLM_DIM
         self.vocab_size = VOCAB_SIZE
+        super().__init__(**kwargs)
 
     def get_text_config(self, decoder: bool = False):
         return self.text_config

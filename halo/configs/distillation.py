@@ -242,9 +242,10 @@ class VisionSpatialAuxArguments(ValidatedConfig):
             aux_lr_scale=self.aux_lr_scale,
         )
         require_int(owner, ge=1, klal_proj_dim=self.klal_proj_dim)
-        if self.klal_layers is not None:
-            if not self.klal_layers or any(not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 for idx in self.klal_layers):
-                raise ValueError(f"{owner}: klal_layers must be a non-empty list of non-negative integers.")
+        if self.klal_layers is not None and (
+            not self.klal_layers or any(not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 for idx in self.klal_layers)
+        ):
+            raise ValueError(f"{owner}: klal_layers must be a non-empty list of non-negative integers.")
         needs_offline_store = any(
             coef > 0.0 for coef in (self.klal_coef, self.presence_aux_coef, self.vfm_pre_coef, self.vfm_post_coef)
         )

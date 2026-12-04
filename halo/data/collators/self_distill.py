@@ -35,7 +35,7 @@ def spatial_image_key(image: Any) -> str:
         image.getpixel((w // 4, h // 4)),
         image.getpixel(((3 * w) // 4, (3 * h) // 4)),
     )
-    return hashlib.sha256(f"{w}x{h}:{getattr(image, 'mode', '')}:{samples}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(f"{w}x{h}:{getattr(image, 'mode', '')}:{samples}".encode()).hexdigest()[:16]
 
 
 def spatial_row_key(history: Sequence[Mapping[str, Any]], images: Sequence[Any] | None = None) -> str:
