@@ -14,10 +14,8 @@ dataset: /outputs/kill_test_5k/hf_dataset
 conversation_field: messages
 images_field: images
 assistant_message_template: "[/INST]"
-train_on_completions_only: true
 
 # --- Selective Vision Unfreezing (top-8 Pixtral blocks 16..23 + multi_modal_projector) ---
-freeze_vision_tower: false
 freeze_projector: false
 freeze_layers_patterns:
   - "*vision_tower.patch_conv*"
@@ -28,7 +26,6 @@ freeze_layers_patterns:
 # --- Self-Distillation Anchor + Chunked Loss ---
 sdpg_beta_base: 0.0
 reference_kl_coef: 0.05
-reference_kl_loss: unnormalized_kl
 use_chunked_distillation_loss: true
 
 # --- Arm B2 Spatial Auxiliary Objectives & Retention Canaries ---
@@ -36,14 +33,11 @@ spatial_targets_dir: /outputs/kill_test_5k_spatial_targets
 spatial_task_type_field: task_type
 klal_coef: 0.1
 klal_layers: [16, 20, 24, 28]
-klal_proj_dim: 256
 presence_aux_coef: 0.1
 vfm_pre_coef: 0.1
 vfm_post_coef: 0.1
 vis_anchor_coef: 0.2
 vision_lr_scale: 0.25
-projector_lr_scale: 1.0
-aux_lr_scale: 10.0
 stratify_eval_by_task_type: true
 retention_canary_doc_anchors: /outputs/kill_test_5k_spatial_targets/doc_canary_anchors.pt
 
@@ -51,7 +45,6 @@ retention_canary_doc_anchors: /outputs/kill_test_5k_spatial_targets/doc_canary_a
 per_device_train_batch_size: 2
 per_device_eval_batch_size: 2
 gradient_accumulation_steps: 4
-gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
 learning_rate: 1.0e-05
@@ -63,16 +56,14 @@ packing: false
 weight_decay: 0.01
 
 # --- Eval, Save & Logging ---
-output_dir: /outputs/smoke_c3_arm_b2
+output_dir: checkpoints/smoke-c3-arm-b2
 overwrite_output_dir: true
 eval_strategy: steps
 eval_steps: 5
-save_strategy: steps
 save_steps: 5
 save_only_model: true
 logging_steps: 1
 logging_first_step: true
 enable_efficiency_metrics: true
-report_to: none
 dataloader_num_workers: 4
 remove_unused_columns: false
