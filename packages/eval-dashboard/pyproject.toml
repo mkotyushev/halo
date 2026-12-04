@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eval-dashboard"
+version = "0.1.0"
+description = "Two-page evaluation comparison and failure-mode explorer for Halo Competition VLM benchmarks."
+requires-python = ">=3.12"
+dependencies = [
+    "starlette>=0.46.0,<1.0.0",
+    "uvicorn>=0.34.0,<1.0.0",
+]
+
+[project.scripts]
+eval-dashboard = "eval_dashboard.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0,<1.0.0",
+    "pytest>=9.0.0,<10.0.0",
+    "ruff>=0.9.9,<1.0.0",
+]
+
+[tool.uv]
+required-version = ">=0.10.5"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eval_dashboard"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 119
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = [
+    "E", "F", "I", "W", "UP", "B", "C4", "SIM", "T20", "PLC0415",
+    "D200", "D202", "D210", "D300", "D419", "ERA001",
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["T20", "SIM117"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-ra"

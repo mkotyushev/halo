@@ -12,14 +12,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 from datasets import load_dataset
 from huggingface_hub import hf_hub_download, snapshot_download
 from PIL import Image
 
-from scripts.eval.vision_metrics import pixel_xywh_to_norm1000, pixel_xyxy_to_norm1000
+from scripts.eval.vision_metrics import (
+    LabeledBox,
+    pixel_xywh_to_norm1000,
+    pixel_xyxy_to_norm1000,
+    resolve_rf_odv2_count_bucket,
+)
 
 DEFAULT_SAMPLING_SEED = 20261202
 DEFAULT_MAX_IMAGE_SIDE = 1024
+RF_ODV2_DEFAULT_MAX_IMAGE_SIDE = 1540
+RF_ODV2_TASKS: tuple[str, ...] = ("rf_odv2_local", "rf_odv2_local_rot35")
 
 BEHAVIOR_REPO_ID = "behavior-spatial-benchmark/BEHAVIOR-Spatial"
 BEHAVIOR_IR_TASKS: tuple[str, ...] = (
@@ -90,6 +98,8 @@ TASK_DEFAULT_LIMITS: dict[str, int] = {
     "mmlu_pro": 280,  # 20 per category across 14 categories
     "ifeval": 200,
     "fresh_docs": 200,
+    "rf_odv2_local": 1000,
+    "rf_odv2_local_rot35": 1000,
 }
 
 TASK_MAX_NEW_TOKENS: dict[str, int] = {
@@ -105,6 +115,8 @@ TASK_MAX_NEW_TOKENS: dict[str, int] = {
     "mmlu_pro": 32,
     "ifeval": 768,
     "fresh_docs": 128,
+    "rf_odv2_local": 4096,
+    "rf_odv2_local_rot35": 4096,
 }
 
 _MMMU_IMAGE_TAG_RE = re.compile(r"<image\s+(\d+)>")
@@ -134,6 +146,7 @@ class EvalItem:
     images: list[Image.Image]
     target: Any
     metadata: dict[str, Any] = field(default_factory=dict)
+    max_new_tokens: int | None = None
 
 
 def has_image_payload(img: Any) -> bool:
@@ -828,12 +841,146 @@ def load_fresh_docs(
     return items
 
 
+def _resolve_rf_odv2_parquet_path(dataset_source: str, *, rotated: bool = False) -> Path | None:
+    """Resolve a local Parquet file path from a direct file or exports directory, or return None for Hub IDs."""
+    cand = Path(dataset_source)
+    if cand.is_file():
+        return cand
+    if cand.is_dir():
+        preferred = (
+            ("rf_odv2_local_v1_rot35.parquet",) if rotated else ("rf_odv2_local_v1.parquet",)
+        )
+        for name in preferred:
+            hit = cand / name
+            if hit.is_file():
+                return hit
+        pattern = "*rot*.parquet" if rotated else "*.parquet"
+        matches = sorted(p for p in cand.glob(pattern) if rotated or "rot" not in p.stem.lower())
+        if matches:
+            return matches[0]
+    return None
+
+
+def _derive_rot35_sibling(rf_odv2_dataset: str | None) -> str | None:
+    """Infer the companion ``*_rot35.parquet`` path next to ``rf_odv2_dataset`` when available."""
+    if not rf_odv2_dataset:
+        return None
+    p = Path(rf_odv2_dataset)
+    if p.is_file():
+        sib = p.with_name(f"{p.stem}_rot35{p.suffix}")
+        return str(sib) if sib.is_file() else None
+    if p.is_dir():
+        hit = _resolve_rf_odv2_parquet_path(rf_odv2_dataset, rotated=True)
+        return str(hit) if hit is not None else None
+    return None
+
+
+def load_rf_odv2_local(
+    dataset_source: str,
+    limit: int,
+    *,
+    task_name: str = "rf_odv2_local",
+    split: str = "test",
+    max_image_side: int = RF_ODV2_DEFAULT_MAX_IMAGE_SIDE,
+) -> list[EvalItem]:
+    """Load frozen curated RF-ODv2 local benchmark (or 35-deg rotated control) from Parquet or HF Hub."""
+    is_rot = task_name == "rf_odv2_local_rot35"
+    local_pq = _resolve_rf_odv2_parquet_path(dataset_source, rotated=is_rot)
+    if local_pq is not None:
+        rows = pq.read_table(local_pq).to_pylist()
+    elif dataset_source.endswith(".parquet"):
+        raise FileNotFoundError(f"RF-ODv2 Parquet file not found: {dataset_source}")
+    else:
+        ds = load_dataset(dataset_source, split=split)
+        rows = [ds[i] for i in range(len(ds))]
+
+    items: list[EvalItem] = []
+    for row in rows[: min(limit, len(rows))]:
+        img_payload = row.get("image_bytes") if row.get("image_bytes") is not None else row.get("image")
+        raw_img = decode_pil_image(img_payload)
+        w = int(row.get("width") or raw_img.size[0])
+        h = int(row.get("height") or raw_img.size[1])
+        img_rgb = _prepare_rgb_image(raw_img, max_image_side)
+
+        raw_classes = row.get("task_classes_json")
+        task_classes = json.loads(raw_classes) if isinstance(raw_classes, str) else list(row.get("task_classes") or [])
+        raw_anns = row.get("annotations_json")
+        anns = json.loads(raw_anns) if isinstance(raw_anns, str) else list(row.get("annotations") or [])
+        raw_stats = row.get("auto_stats_json")
+        auto_stats = json.loads(raw_stats) if isinstance(raw_stats, str) else dict(row.get("auto_stats") or {})
+        raw_prov = row.get("provenance_json")
+        prov = json.loads(raw_prov) if isinstance(raw_prov, str) else dict(row.get("provenance") or {})
+        raw_tags = row.get("tags_json")
+        tags = json.loads(raw_tags) if isinstance(raw_tags, str) else list(row.get("tags") or [])
+
+        gt_boxes: list[LabeledBox] = []
+        for ann in anns:
+            label = str(ann.get("label", "")).strip()
+            if not label:
+                continue
+            norm_coords = ann.get("bbox_norm1000")
+            if isinstance(norm_coords, list) and len(norm_coords) == 4:
+                box = (float(norm_coords[0]), float(norm_coords[1]), float(norm_coords[2]), float(norm_coords[3]))
+            else:
+                px = ann.get("bbox_xyxy_px") or ann.get("bbox")
+                if not isinstance(px, list) or len(px) != 4:
+                    continue
+                box = pixel_xyxy_to_norm1000(px, width=w, height=h)
+            if box[2] > box[0] and box[3] > box[1]:
+                gt_boxes.append(LabeledBox(label=label, bbox=box))
+
+        if not task_classes:
+            task_classes = sorted({g.label for g in gt_boxes})
+
+        cls_list = ", ".join(f'"{c}"' for c in task_classes)
+        prompt = (
+            f"Detect every instance of the following classes in the image: {cls_list}. "
+            'Return ONLY a JSON list of objects with keys "label" and "bbox" in normalized [0, 1000] integer coordinates: '
+            '[{"label": "<class>", "bbox": [x1, y1, x2, y2]}, ...]. '
+            "If none are present, return []."
+        )
+        num_objects = len(gt_boxes)
+        count_bucket = str(auto_stats.get("count_bucket") or resolve_rf_odv2_count_bucket(num_objects))
+        aa_info = auto_stats.get("axis_alignment") or {}
+        dyn_tokens = 8192 if num_objects >= 201 else 4096
+
+        items.append(
+            EvalItem(
+                task=task_name,
+                item_id=str(row["image_id"]),
+                prompt=prompt,
+                images=[img_rgb],
+                target=gt_boxes,
+                max_new_tokens=dyn_tokens,
+                metadata={
+                    "domain": str(row.get("domain", "unknown")),
+                    "task_id": str(row.get("task_id", "")),
+                    "task_classes": task_classes,
+                    "num_objects": num_objects,
+                    "count_bucket": count_bucket,
+                    "stress_axis_aligned": bool(aa_info.get("stress_axis_aligned", False)),
+                    "max_collinear_run": int(aa_info.get("max_collinear_run", 0)),
+                    "dominant_axis": str(aa_info.get("dominant_axis", "none")),
+                    "tier": str(prov.get("tier", "tier1_post_2025")),
+                    "license": str(prov.get("license", "")),
+                    "source": str(prov.get("source", "")),
+                    "source_image_id": str(row.get("source_image_id", "")) if is_rot else "",
+                    "angle_deg": float(row.get("angle_deg", 0.0)) if is_rot else 0.0,
+                    "tags": tags,
+                },
+            )
+        )
+    return items
+
+
 def load_task_items(
     task: str,
     *,
     max_samples: int | None = None,
     max_image_side: int = DEFAULT_MAX_IMAGE_SIDE,
     fresh_dataset: str | None = None,
+    rf_odv2_dataset: str | None = None,
+    rf_odv2_rot_dataset: str | None = None,
 ) -> list[EvalItem]:
     """Dispatch one named benchmark task to its deterministic loader."""
     limit = max_samples if max_samples is not None else TASK_DEFAULT_LIMITS[task]
@@ -863,4 +1010,17 @@ def load_task_items(
         if not fresh_dataset:
             raise ValueError("Task 'fresh_docs' requires --fresh_dataset to be specified.")
         return load_fresh_docs(fresh_dataset, limit, max_image_side=max_image_side)
-    raise ValueError(f"Unknown evaluation task: {task!r}. Valid tasks: {', '.join(ALL_BUILTIN_TASKS)}, fresh_docs")
+    if task == "rf_odv2_local":
+        if not rf_odv2_dataset:
+            raise ValueError("Task 'rf_odv2_local' requires --rf_odv2_dataset to be specified.")
+        return load_rf_odv2_local(rf_odv2_dataset, limit, task_name=task, max_image_side=max_image_side)
+    if task == "rf_odv2_local_rot35":
+        source = rf_odv2_rot_dataset or _derive_rot35_sibling(rf_odv2_dataset)
+        if not source:
+            raise ValueError(
+                "Task 'rf_odv2_local_rot35' requires --rf_odv2_rot_dataset (or a sibling *_rot35.parquet next to --rf_odv2_dataset)."
+            )
+        return load_rf_odv2_local(source, limit, task_name=task, max_image_side=max_image_side)
+    raise ValueError(
+        f"Unknown evaluation task: {task!r}. Valid tasks: {', '.join(ALL_BUILTIN_TASKS)}, fresh_docs, {', '.join(RF_ODV2_TASKS)}"
+    )

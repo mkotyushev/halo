@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 import io
+import json
+from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 from PIL import Image
 
 from halo.data.pipeline.vlm_rows import build_vlm_history
-from scripts.eval.vision_benchmarks import decode_pil_image, has_image_payload, parse_mcq_options
+from scripts.eval.thinking import resolve_task_max_tokens
+from scripts.eval.vision_benchmarks import (
+    decode_pil_image,
+    has_image_payload,
+    load_task_items,
+    parse_mcq_options,
+)
 from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
@@ -19,19 +29,23 @@ from scripts.eval.vision_dedup import (
     make_halo_row,
 )
 from scripts.eval.vision_metrics import (
+    LabeledBox,
     check_ifeval_instruction,
     compute_anls,
     compute_ap50_from_records,
     compute_box_area_fraction,
     compute_il_mcc,
     compute_iou,
+    detect_repetition_collapse,
     extract_mcq_letter,
     match_boxes_hungarian,
     parse_boxes,
     parse_count,
+    parse_labeled_boxes,
     pixel_xywh_to_norm1000,
     pixel_xyxy_to_norm1000,
     resolve_box_area_stratum,
+    resolve_rf_odv2_size_bucket,
     score_coco_det_dataset,
     score_counting,
     score_grounding,
@@ -40,6 +54,7 @@ from scripts.eval.vision_metrics import (
     score_mcq,
     score_ocrbench,
     score_realworldqa,
+    score_rf_odv2_dataset,
 )
 
 
@@ -353,6 +368,135 @@ def test_decode_pil_image_handles_raw_parquet_image_structs():
         "C": "right",
         "D": "below",
     }
+
+
+def test_parse_labeled_boxes_and_rf_odv2_collapse_scoring():
+    classes = ["car", "hard hat"]
+    clean_text = '```json\n[{"label": "Cars", "bbox": [10, 20, 60, 70]}, {"label": "hard_hat", "bbox": [100, 100, 160, 160]}]\n```'
+    dets, parsed_clean = parse_labeled_boxes(clean_text, valid_classes=classes)
+    assert parsed_clean is True
+    assert len(dets) == 2
+    assert dets[0].label == "car" and dets[1].label == "hard hat"
+
+    # Truncated mid-array JSON still recovers emitted complete objects while flagging parsed_clean=False.
+    trunc_text = '[{"label": "car", "bbox": [10, 20, 60, 70]}, {"label": "car", "bbox": [10, 20, 60, 70]}, {"label": "car", "bbox": [10, 20,'
+    rec_dets, rec_clean = parse_labeled_boxes(trunc_text, valid_classes=classes)
+    assert rec_clean is False
+    assert len(rec_dets) == 2
+
+    # Repetition collapse detection flags repeated near-identical boxes.
+    loop_pred = json.dumps([{"label": "car", "bbox": [100, 100, 140, 140]}] * 6)
+    loop_dets, _ = parse_labeled_boxes(loop_pred, valid_classes=["car"])
+    col = detect_repetition_collapse(loop_pred, loop_dets, parsed_clean=True)
+    assert col["loop_collapse"] is True
+    assert col["dup_box_count"] == 5
+
+    # Full RF-ODv2 dataset scoring across 2 scenes (1 non-aligned perfect, 1 axis-aligned loop collapse).
+    assert resolve_rf_odv2_size_bucket((0.0, 0.0, 50.0, 50.0)) == "<1%"
+    assert resolve_rf_odv2_size_bucket((0.0, 0.0, 150.0, 150.0)) == "1-<3%"
+    assert resolve_rf_odv2_size_bucket((0.0, 0.0, 250.0, 250.0)) == "3-<10%"
+    assert resolve_rf_odv2_size_bucket((0.0, 0.0, 400.0, 400.0)) == ">=10%"
+
+    gt_0 = [
+        LabeledBox("car", (10.0, 20.0, 60.0, 70.0)),  # 0.25% -> <1%
+        LabeledBox("hard hat", (200.0, 200.0, 600.0, 600.0)),  # 16% -> >=10%
+    ]
+    gt_1 = [LabeledBox("car", (100.0, 100.0 + i * 35.0, 140.0, 130.0 + i * 35.0)) for i in range(16)]
+    pred_0 = json.dumps(
+        [
+            {"label": "car", "bbox": [10, 20, 60, 70]},
+            {"label": "hard hat", "bbox": [200, 200, 600, 600]},
+        ]
+    )
+    summary, details = score_rf_odv2_dataset(
+        [pred_0, loop_pred],
+        [gt_0, gt_1],
+        [["car", "hard hat"], ["car"]],
+        [
+            {"domain": "health_safety", "count_bucket": "0-50", "tier": "tier1_post_2025", "stress_axis_aligned": False},
+            {"domain": "transport_logistics_retail", "count_bucket": "0-50", "tier": "tier1_post_2025", "stress_axis_aligned": True},
+        ],
+    )
+    assert summary["map50"] > 0.5
+    assert summary["recall_50_sz_ge10"] == 1.0
+    assert summary["loop_collapse_rate"] == pytest.approx(0.5)
+    assert summary["loop_collapse_rate_axis_aligned"] == pytest.approx(1.0)
+    assert summary["loop_collapse_rate_non_aligned"] == pytest.approx(0.0)
+    assert summary["f1_50_non_aligned_count_matched"] == pytest.approx(1.0)
+    assert details[0]["f1_50"] == pytest.approx(1.0)
+    assert details[1]["loop_collapse"] is True
+
+
+def test_load_rf_odv2_local_parquet_and_dynamic_token_budget(tmp_path: Path):
+    buf = io.BytesIO()
+    Image.new("RGB", (2000, 1000), color=(40, 80, 120)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+
+    small_anns = [{"ann_id": 1, "label": "car", "bbox_xyxy_px": [100, 100, 200, 200], "bbox_norm1000": [50, 100, 100, 200]}]
+    dense_anns = [
+        {"ann_id": i + 1, "label": "panel", "bbox_xyxy_px": [10, 10, 30, 30], "bbox_norm1000": [5, 10, 15, 30]}
+        for i in range(210)
+    ]
+    rows = [
+        {
+            "image_id": "img_small",
+            "image_bytes": img_bytes,
+            "width": 2000,
+            "height": 1000,
+            "domain": "transport_logistics_retail",
+            "task_id": "cars",
+            "task_classes_json": json.dumps(["car", "truck"]),
+            "annotations_json": json.dumps(small_anns),
+            "auto_stats_json": json.dumps({"count_bucket": "0-50", "axis_alignment": {"stress_axis_aligned": True, "max_collinear_run": 12}}),
+            "provenance_json": json.dumps({"tier": "tier1_post_2025", "license": "CC-BY-4.0", "source": "openaerialmap"}),
+            "tags_json": json.dumps([]),
+        },
+        {
+            "image_id": "img_dense",
+            "image_bytes": img_bytes,
+            "width": 2000,
+            "height": 1000,
+            "domain": "industry_infrastructure",
+            "task_id": "solar",
+            "task_classes_json": json.dumps(["panel"]),
+            "annotations_json": json.dumps(dense_anns),
+            "auto_stats_json": json.dumps({"count_bucket": "201-400", "axis_alignment": {"stress_axis_aligned": False}}),
+            "provenance_json": json.dumps({"tier": "tier1_post_2025", "license": "CC-BY-4.0", "source": "pvis"}),
+            "tags_json": json.dumps([]),
+        },
+    ]
+    pq_path = tmp_path / "rf_odv2_local_v1.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), pq_path)
+
+    rot_rows = [
+        {
+            "image_id": "img_small_rot35",
+            "source_image_id": "img_small",
+            "angle_deg": 35.0,
+            "image_bytes": img_bytes,
+            "width": 2000,
+            "height": 1000,
+            "domain": "transport_logistics_retail",
+            "task_id": "cars",
+            "task_classes_json": json.dumps(["car", "truck"]),
+            "annotations_json": json.dumps(small_anns),
+            "auto_stats_json": json.dumps({"count_bucket": "0-50", "axis_alignment": {"stress_axis_aligned": False}}),
+        }
+    ]
+    pq.write_table(pa.Table.from_pylist(rot_rows), tmp_path / "rf_odv2_local_v1_rot35.parquet")
+
+    items = load_task_items("rf_odv2_local", max_image_side=1540, rf_odv2_dataset=str(pq_path))
+    assert len(items) == 2
+    assert items[0].images[0].size == (1540, 770)
+    assert items[0].max_new_tokens == 4096
+    assert items[1].max_new_tokens == 8192
+    assert items[0].metadata["stress_axis_aligned"] is True
+    assert resolve_task_max_tokens("rf_odv2_local", thinking_enabled=False, base_override=8192) == 8192
+    assert resolve_task_max_tokens("rf_odv2_local", thinking_enabled=True, thinking_budget=1536, base_override=8192) == 9728
+
+    rot_items = load_task_items("rf_odv2_local_rot35", max_image_side=1540, rf_odv2_dataset=str(pq_path))
+    assert len(rot_items) == 1
+    assert rot_items[0].metadata["source_image_id"] == "img_small"
 
 
 if __name__ == "__main__":

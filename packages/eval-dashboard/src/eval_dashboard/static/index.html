@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Halo Eval Dashboard — 2-Tier Vision &amp; Retention</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-left">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1>Halo Eval Dashboard</h1>
+        <span class="edition-tag">2-Tier Vision + Retention</span>
+      </div>
+      <div class="meta-row">
+        <span id="meta-runs-count" class="mono">Loading runs…</span>
+        <span class="sep">·</span>
+        <span id="meta-runs-dir" class="mono"></span>
+      </div>
+    </div>
+
+    <nav class="page-nav" aria-label="Dashboard pages">
+      <button id="nav-overview" class="nav-tab is-active" data-page="overview" type="button">
+        1. Overview &amp; Bar Plots
+      </button>
+      <button id="nav-detail" class="nav-tab" data-page="detail" type="button">
+        2. Dataset Deep-Dive &amp; Failure Modes
+      </button>
+    </nav>
+
+    <div class="masthead-actions">
+      <label class="inline-select">
+        <span>Baseline Δ</span>
+        <select id="baseline-select"></select>
+      </label>
+      <button id="btn-reload" class="btn btn-secondary" type="button" title="Rescan runs directory">
+        <span class="btn-icon">↻</span> Reload
+      </button>
+      <button id="btn-theme" class="btn btn-ghost" type="button" title="Toggle paper/slate theme">
+        Slate
+      </button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="empty-state" class="panel empty-panel" hidden>
+      <h2>No completed evaluation runs found</h2>
+      <p id="empty-state-msg">Waiting for summary.json files in the configured runs directory.</p>
+    </div>
+
+    <!-- ==================== PAGE 1: OVERVIEW & BAR PLOTS ==================== -->
+    <section id="page-overview" class="page-view">
+      <section class="panel model-bar-panel">
+        <div class="panel-head-inline">
+          <div>
+            <span class="eyebrow">Active Models</span>
+            <span class="subtle-note">Click pills to toggle series · Click any dataset bar below to open its failure-mode tab</span>
+          </div>
+          <div class="view-toggle-group" role="group" aria-label="Rightmost summary metric">
+            <label class="inline-check">
+              <input id="toggle-bar-labels" type="checkbox" checked />
+              <span>Value labels</span>
+            </label>
+          </div>
+        </div>
+        <div id="model-pills" class="model-pills"></div>
+      </section>
+
+      <section id="kpi-strip" class="kpi-strip"></section>
+
+      <section class="panel chart-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Benchmark Scores by Dataset, Tier Groups &amp; Overall Average</h2>
+            <p class="panel-subtitle">
+              11 deterministic tasks grouped into Tier 1 (Perception), Tier 2 (Post-Feb-2026 Fresh), and General Retention — with Tier Group summaries and Average pinned on the right.
+            </p>
+          </div>
+          <div id="chart-legend" class="chart-legend"></div>
+        </div>
+        <div class="chart-scroll">
+          <div id="overview-chart" class="svg-chart-host"></div>
+        </div>
+        <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Detailed Benchmark Comparison &amp; Headroom Matrix</h2>
+            <p class="panel-subtitle">
+              Primary scores, deltas vs selected baseline, secondary diagnostics, and remaining headroom to 100%.
+            </p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="overview-table" class="ledger-table"></table>
+        </div>
+      </section>
+    </section>
+
+    <!-- ==================== PAGE 2: DATASET DEEP-DIVE ==================== -->
+    <section id="page-detail" class="page-view" hidden>
+      <div class="dataset-tabs-wrap">
+        <div id="dataset-tabs" class="dataset-tabs" role="tablist" aria-label="Dataset tabs"></div>
+      </div>
+
+      <section class="panel detail-header-panel">
+        <div class="detail-title-row">
+          <div>
+            <div class="detail-badges" id="detail-badges"></div>
+            <h2 id="detail-title">Select a dataset</h2>
+            <p id="detail-desc" class="panel-subtitle"></p>
+          </div>
+          <div class="detail-controls">
+            <label class="inline-select">
+              <span>Focus Model</span>
+              <select id="detail-focus-select"></select>
+            </label>
+            <label class="inline-select">
+              <span>Compare vs</span>
+              <select id="detail-compare-select"></select>
+            </label>
+          </div>
+        </div>
+        <div id="detail-kpi-row" class="detail-kpi-row"></div>
+      </section>
+
+      <div class="two-col-grid">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>Failure Mode Breakdown</h3>
+              <p class="panel-subtitle">Distribution of pass &amp; failure categories across models (click any row to filter samples below).</p>
+            </div>
+          </div>
+          <div id="failure-modes-bars" class="stacked-bars-list"></div>
+          <div id="failure-modes-table" class="mode-breakdown-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>Optimization Room &amp; Actionable Levers</h3>
+              <p class="panel-subtitle">Quantified point headroom from observed failure modes on the focus model.</p>
+            </div>
+          </div>
+          <div id="opt-room-list" class="opt-room-list"></div>
+        </section>
+      </div>
+
+      <div class="two-col-grid">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 id="diag-chart-title">Task Diagnostics</h3>
+              <p id="diag-chart-subtitle" class="panel-subtitle"></p>
+            </div>
+          </div>
+          <div id="diag-badges" class="diag-badges"></div>
+          <div id="diag-chart" class="svg-chart-host"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>Cross-Model Diff &amp; Weakest Strata</h3>
+              <p class="panel-subtitle">Click a diff quadrant or stratum row to inspect those exact items below.</p>
+            </div>
+          </div>
+          <div id="diff-quadrant-grid" class="diff-grid"></div>
+          <div id="strata-list" class="strata-list"></div>
+        </section>
+      </div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Sample &amp; Failure Inspector</h3>
+            <p id="samples-summary" class="panel-subtitle">Inspect prompts, image bounding-box overlays, predictions, and thinking traces.</p>
+          </div>
+          <div class="sample-filters">
+            <select id="filter-mode" title="Filter by failure mode"></select>
+            <select id="filter-stratum" title="Filter by stratum"></select>
+            <select id="filter-quadrant" title="Filter by cross-model diff">
+              <option value="all">Diff: All items</option>
+              <option value="challenger_only">Gains (Compare fixed Focus)</option>
+              <option value="baseline_only">Regressions (Focus passed, Compare failed)</option>
+              <option value="both_fail">Shared Failures (Both failed)</option>
+              <option value="both_pass">Shared Passes (Both passed)</option>
+            </select>
+            <input id="filter-search" class="search-input" type="search" placeholder="Search id, prompt, category, text…" />
+            <button id="btn-clear-filters" class="btn btn-ghost btn-xs" type="button">Reset</button>
+          </div>
+        </div>
+        <div id="samples-grid" class="samples-grid"></div>
+        <div class="pager-row">
+          <button id="btn-prev-page" class="btn btn-secondary btn-xs" type="button">← Previous</button>
+          <span id="pager-info" class="mono"></span>
+          <button id="btn-next-page" class="btn btn-secondary btn-xs" type="button">Next →</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

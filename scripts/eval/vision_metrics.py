@@ -6,6 +6,7 @@ import json
 import math
 import re
 import string
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,17 @@ DEFAULT_ANLS_THRESHOLD = 0.5
 SMALL_BOX_AREA_FRACTION = 0.01
 MEDIUM_BOX_AREA_FRACTION = 0.10
 AREA_STRATA: tuple[str, ...] = ("small", "medium", "large")
+RF_ODV2_SIZE_BUCKETS: tuple[str, ...] = ("<1%", "1-<3%", "3-<10%", ">=10%")
+RF_ODV2_SIZE_SLUGS: dict[str, str] = {"<1%": "lt1", "1-<3%": "1_3", "3-<10%": "3_10", ">=10%": "ge10"}
+RF_ODV2_COUNT_BUCKETS: tuple[str, ...] = ("0-50", "51-100", "101-200", "201-400", "401+")
+RF_ODV2_COUNT_SLUGS: dict[str, str] = {
+    "0-50": "0_50",
+    "51-100": "51_100",
+    "101-200": "101_200",
+    "201-400": "201_400",
+    "401+": "401_plus",
+}
+COCO_MAP_THRESHOLDS: tuple[float, ...] = tuple(round(0.50 + 0.05 * i, 2) for i in range(10))
 
 _NUMBER_WORDS: dict[str, int] = {
     "zero": 0,
@@ -74,6 +86,15 @@ _LANG_STOPWORDS: dict[str, tuple[str, ...]] = {
     "sw": ("na", "ya", "wa", "kwa", "ni", "katika", "kama", "lakini", "au", "hii"),
     "fi": ("ja", "on", "ei", "että", "oli", "kun", "tai", "sen", "niin", "mutta"),
 }
+
+
+@dataclass(frozen=True)
+class LabeledBox:
+    """One labeled detection box in normalized ``[0, 1000]`` coordinates with optional confidence."""
+
+    label: str
+    bbox: tuple[float, float, float, float]
+    score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -846,3 +867,689 @@ def score_ifeval_row(
         "prompt_strict": 1.0 if all(results) else 0.0,
         "instruction_strict": float(sum(results)) / float(len(results)),
     }
+
+
+_LABELED_OBJ_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+_TEXT_REPEAT_CHUNK_RE = re.compile(r"(.{12,120}?)(?:\s*,?\s*\1){4,}", re.DOTALL)
+
+
+def resolve_rf_odv2_size_bucket(box: tuple[float, float, float, float]) -> str:
+    """Classify a normalized ``[0, 1000]`` box into RF-ODv2 relative-area buckets (<1%, 1-<3%, 3-<10%, >=10%)."""
+    frac = compute_box_area_fraction(box)
+    if frac < 0.01:
+        return "<1%"
+    if frac < 0.03:
+        return "1-<3%"
+    if frac < 0.10:
+        return "3-<10%"
+    return ">=10%"
+
+
+def resolve_rf_odv2_count_bucket(num_objects: int) -> str:
+    """Map an image's ground-truth object count to its RF-ODv2 count bucket."""
+    if num_objects <= 50:
+        return "0-50"
+    if num_objects <= 100:
+        return "51-100"
+    if num_objects <= 200:
+        return "101-200"
+    if num_objects <= 400:
+        return "201-400"
+    return "401+"
+
+
+def _canonicalize_label_text(raw: str) -> str:
+    return re.sub(r"\s+", " ", raw.strip().lower().replace("_", " ").replace("-", " "))
+
+
+def normalize_detection_label(
+    label: str,
+    valid_classes: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Normalize a predicted class label and match case/separator/plural variants to ``valid_classes``."""
+    norm = _canonicalize_label_text(label)
+    if not valid_classes:
+        return norm
+    canon_map = {_canonicalize_label_text(c): c for c in valid_classes}
+    if norm in canon_map:
+        return canon_map[norm]
+    # Try simple singular/plural stripping if it resolves uniquely in valid_classes.
+    variants = []
+    if norm.endswith("es") and len(norm) > 3:
+        variants.append(norm[:-2])
+    if norm.endswith("s") and len(norm) > 2:
+        variants.append(norm[:-1])
+    variants.append(f"{norm}s")
+    for cand in variants:
+        if cand in canon_map:
+            return canon_map[cand]
+    return norm
+
+
+def _extract_labeled_from_json_obj(
+    obj: Any,
+    valid_classes: list[str] | tuple[str, ...] | None = None,
+) -> list[LabeledBox]:
+    out: list[LabeledBox] = []
+    if isinstance(obj, list):
+        for item in obj:
+            out.extend(_extract_labeled_from_json_obj(item, valid_classes=valid_classes))
+    elif isinstance(obj, dict):
+        for container_key in ("detections", "objects", "predictions", "annotations", "items"):
+            if container_key in obj and isinstance(obj[container_key], list):
+                out.extend(_extract_labeled_from_json_obj(obj[container_key], valid_classes=valid_classes))
+        raw_label = None
+        for lkey in ("label", "class", "category", "name", "class_name"):
+            if isinstance(obj.get(lkey), str) and obj[lkey].strip():
+                raw_label = obj[lkey]
+                break
+        raw_box = None
+        for bkey in ("bbox", "box", "bbox_2d", "box_2d"):
+            val = obj.get(bkey)
+            if isinstance(val, list) and len(val) == 4:
+                raw_box = val
+                break
+        if raw_box is None and all(k in obj for k in ("x1", "y1", "x2", "y2")):
+            raw_box = [obj["x1"], obj["y1"], obj["x2"], obj["y2"]]
+        if raw_label is not None and raw_box is not None:
+            try:
+                coords = (float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3]))
+            except (TypeError, ValueError):
+                coords = None
+            if coords is not None:
+                norm_box = _normalize_box(coords)
+                if norm_box is not None:
+                    raw_score = obj.get("score", obj.get("confidence"))
+                    score_val: float | None = None
+                    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(raw_score):
+                        score_val = float(raw_score)
+                    out.append(
+                        LabeledBox(
+                            label=normalize_detection_label(raw_label, valid_classes=valid_classes),
+                            bbox=norm_box,
+                            score=score_val,
+                        )
+                    )
+    return out
+
+
+def parse_labeled_boxes(
+    text: str,
+    *,
+    valid_classes: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[LabeledBox], bool]:
+    """Parse multi-class labeled JSON detections, recovering partial objects from truncated generations."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return [], False
+
+    candidates = [stripped]
+    for match in _JSON_FENCE_RE.finditer(stripped):
+        candidates.insert(0, match.group(1).strip())
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        extracted = _extract_labeled_from_json_obj(parsed, valid_classes=valid_classes)
+        if extracted or parsed == [] or (
+            isinstance(parsed, dict)
+            and any(parsed.get(k) == [] for k in ("detections", "objects", "predictions", "boxes"))
+        ):
+            return extracted, True
+        if valid_classes and len(valid_classes) == 1:
+            bare = _extract_boxes_from_json_obj(parsed)
+            if bare:
+                lbl = valid_classes[0]
+                return [LabeledBox(label=lbl, bbox=b) for b in bare], True
+
+    # Recover individual complete JSON objects when dense generation was truncated mid-array.
+    recovered: list[LabeledBox] = []
+    for obj_match in _LABELED_OBJ_RE.finditer(stripped):
+        try:
+            parsed_obj = json.loads(obj_match.group(0))
+        except json.JSONDecodeError:
+            continue
+        recovered.extend(_extract_labeled_from_json_obj(parsed_obj, valid_classes=valid_classes))
+    if recovered:
+        return recovered, False
+
+    if valid_classes and len(valid_classes) == 1:
+        bare_fallback = parse_boxes(stripped)
+        if bare_fallback:
+            lbl = valid_classes[0]
+            return [LabeledBox(label=lbl, bbox=b) for b in bare_fallback], False
+
+    return [], False
+
+
+def _compute_iou_matrix(
+    boxes_a: list[tuple[float, float, float, float]],
+    boxes_b: list[tuple[float, float, float, float]],
+) -> np.ndarray:
+    """Vectorized pairwise IoU matrix of shape ``(len(boxes_a), len(boxes_b))``."""
+    if not boxes_a or not boxes_b:
+        return np.zeros((len(boxes_a), len(boxes_b)), dtype=np.float64)
+    a = np.asarray(boxes_a, dtype=np.float64)
+    b = np.asarray(boxes_b, dtype=np.float64)
+    ix1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    iy1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    ix2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    iy2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+    area_a = np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1])
+    area_b = np.maximum(0.0, b[:, 2] - b[:, 0]) * np.maximum(0.0, b[:, 3] - b[:, 1])
+    union = area_a[:, None] + area_b[None, :] - inter
+    return np.where(union > 0.0, inter / np.maximum(union, 1e-12), 0.0)
+
+
+def _match_boxes_hungarian_fast(
+    pred_boxes: list[tuple[float, float, float, float]],
+    gt_boxes: list[tuple[float, float, float, float]],
+    *,
+    iou_threshold: float = DEFAULT_IOU_THRESHOLD,
+) -> DetectionMatch:
+    """Vectorized Hungarian matching scaling cleanly to 500+ object scenes."""
+    n_pred = len(pred_boxes)
+    n_gt = len(gt_boxes)
+    if n_pred == 0 or n_gt == 0:
+        return DetectionMatch(
+            tp=0,
+            fp=n_pred,
+            fn=n_gt,
+            mean_matched_iou=0.0,
+            matched_flags=(False,) * n_pred,
+            matched_gt_flags=(False,) * n_gt,
+        )
+    iou_mat = _compute_iou_matrix(pred_boxes, gt_boxes)
+    row_ind, col_ind = linear_sum_assignment(-iou_mat)
+    flags = [False] * n_pred
+    gt_flags = [False] * n_gt
+    matched_ious: list[float] = []
+    for r, c in zip(row_ind, col_ind, strict=True):
+        if iou_mat[r, c] >= iou_threshold:
+            flags[r] = True
+            gt_flags[c] = True
+            matched_ious.append(float(iou_mat[r, c]))
+    tp = len(matched_ious)
+    return DetectionMatch(
+        tp=tp,
+        fp=n_pred - tp,
+        fn=n_gt - tp,
+        mean_matched_iou=float(np.mean(matched_ious)) if matched_ious else 0.0,
+        matched_flags=tuple(flags),
+        matched_gt_flags=tuple(gt_flags),
+    )
+
+
+def detect_repetition_collapse(
+    raw_text: str,
+    pred_boxes: list[LabeledBox],
+    *,
+    parsed_clean: bool = True,
+    finish_reason: str = "stop",
+    thinking_truncated: bool = False,
+    dup_iou_threshold: float = 0.85,
+) -> dict[str, Any]:
+    """Detect repetitive-box / coordinate loop collapse and truncation signals on one detection output."""
+    n_pred = len(pred_boxes)
+    dup_count = 0
+    max_consec_dup = 0
+    cur_consec_dup = 0
+    by_class: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+
+    for idx, det in enumerate(pred_boxes):
+        prev_same = by_class[det.label]
+        is_dup = False
+        if prev_same:
+            ious = _compute_iou_matrix([det.bbox], prev_same)[0]
+            if float(ious.max()) >= dup_iou_threshold:
+                is_dup = True
+        prev_same.append(det.bbox)
+        if is_dup:
+            dup_count += 1
+        if idx > 0 and pred_boxes[idx - 1].label == det.label and compute_iou(pred_boxes[idx - 1].bbox, det.bbox) >= dup_iou_threshold:
+            cur_consec_dup += 1
+            if cur_consec_dup > max_consec_dup:
+                max_consec_dup = cur_consec_dup
+        else:
+            cur_consec_dup = 0
+
+    text_loop = bool(_TEXT_REPEAT_CHUNK_RE.search(raw_text or ""))
+    stripped = (raw_text or "").strip()
+    unclosed_json = bool(stripped.startswith("[") and not stripped.endswith("]") and not parsed_clean)
+    truncated = bool(finish_reason == "length" or thinking_truncated or unclosed_json)
+    dup_rate = (float(dup_count) / float(n_pred)) if n_pred > 0 else 0.0
+    loop_collapse = bool(
+        text_loop
+        or max_consec_dup >= 4
+        or (dup_count >= 5 and dup_rate >= 0.25)
+    )
+    return {
+        "dup_box_count": dup_count,
+        "dup_box_rate": dup_rate,
+        "max_repeated_box_run": max_consec_dup + (1 if max_consec_dup > 0 else 0),
+        "text_loop_detected": text_loop,
+        "truncated": truncated,
+        "loop_collapse": loop_collapse,
+    }
+
+
+def _compute_multiclass_map(
+    image_indices: list[int],
+    preds_per_image: list[list[LabeledBox]],
+    gts_per_image: list[list[LabeledBox]],
+    thresholds: tuple[float, ...] = COCO_MAP_THRESHOLDS,
+) -> dict[str, float]:
+    """Compute COCO-style 101-point mAP@50, mAP@75, and mAP@50:95 across a selected slice of images."""
+    gt_by_cls_img: dict[str, dict[int, list[tuple[float, float, float, float]]]] = defaultdict(lambda: defaultdict(list))
+    pred_by_cls: dict[str, list[tuple[float, int, tuple[float, float, float, float]]]] = defaultdict(list)
+    total_gt_by_cls: dict[str, int] = defaultdict(int)
+
+    for img_idx in image_indices:
+        for gt in gts_per_image[img_idx]:
+            gt_by_cls_img[gt.label][img_idx].append(gt.bbox)
+            total_gt_by_cls[gt.label] += 1
+        img_preds = preds_per_image[img_idx]
+        n_img_preds = max(len(img_preds), 1)
+        for rank, det in enumerate(img_preds):
+            score = det.score if det.score is not None else (1.0 - (float(rank) / float(n_img_preds + 1)))
+            pred_by_cls[det.label].append((score, img_idx, det.bbox))
+
+    gt_classes = sorted(cls for cls, cnt in total_gt_by_cls.items() if cnt > 0)
+    if not gt_classes:
+        return {"map50": 0.0, "map75": 0.0, "map50_95": 0.0}
+
+    ap_by_thr: dict[float, list[float]] = {thr: [] for thr in thresholds}
+    for cls in gt_classes:
+        cls_preds = sorted(pred_by_cls.get(cls, []), key=lambda item: item[0], reverse=True)
+        total_gt = total_gt_by_cls[cls]
+        if not cls_preds:
+            for thr in thresholds:
+                ap_by_thr[thr].append(0.0)
+            continue
+
+        # Precompute per-image IoU matrices once per class across all 10 thresholds.
+        by_img_pred_indices: dict[int, list[int]] = defaultdict(list)
+        for p_idx, (_, img_idx, _) in enumerate(cls_preds):
+            by_img_pred_indices[img_idx].append(p_idx)
+        iou_cache: dict[int, tuple[dict[int, int], np.ndarray]] = {}
+        for img_idx, p_idxs in by_img_pred_indices.items():
+            img_gts = gt_by_cls_img[cls].get(img_idx)
+            if not img_gts:
+                continue
+            p_boxes = [cls_preds[p_idx][2] for p_idx in p_idxs]
+            local_map = {p_idx: loc for loc, p_idx in enumerate(p_idxs)}
+            iou_cache[img_idx] = (local_map, _compute_iou_matrix(p_boxes, img_gts))
+
+        for thr in thresholds:
+            matched_gt: dict[int, list[bool]] = {
+                img_idx: [False] * len(boxes) for img_idx, boxes in gt_by_cls_img[cls].items()
+            }
+            records: list[tuple[float, bool]] = []
+            for p_idx, (score, img_idx, _) in enumerate(cls_preds):
+                cached = iou_cache.get(img_idx)
+                if cached is None:
+                    records.append((score, False))
+                    continue
+                local_map, mat = cached
+                row = mat[local_map[p_idx]]
+                used = matched_gt[img_idx]
+                best_j = -1
+                best_iou = thr
+                for j, val in enumerate(row):
+                    if not used[j] and float(val) >= best_iou:
+                        best_iou = float(val)
+                        best_j = j
+                if best_j >= 0:
+                    used[best_j] = True
+                    records.append((score, True))
+                else:
+                    records.append((score, False))
+            ap_by_thr[thr].append(compute_ap50_from_records(records, total_gt=total_gt))
+
+    map50 = float(np.mean(ap_by_thr[0.50])) if 0.50 in ap_by_thr else 0.0
+    map75 = float(np.mean(ap_by_thr[0.75])) if 0.75 in ap_by_thr else 0.0
+    map50_95 = float(np.mean([float(np.mean(vals)) for vals in ap_by_thr.values()]))
+    return {"map50": map50, "map75": map75, "map50_95": map50_95}
+
+
+def score_rf_odv2_dataset(
+    raw_predictions: list[str],
+    gt_detections_per_image: list[list[LabeledBox]],
+    task_classes_per_image: list[list[str]],
+    metadata_per_image: list[dict[str, Any]],
+    *,
+    finish_reasons: list[str] | None = None,
+    thinking_truncated: list[bool] | None = None,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Score multi-class RF-ODv2 detections with COCO mAP, RF-ODv2 strata, and axis-aligned collapse diagnostics."""
+    n = len(raw_predictions)
+    if len(gt_detections_per_image) != n or len(task_classes_per_image) != n or len(metadata_per_image) != n:
+        raise ValueError("All RF-ODv2 scoring input lists must have identical lengths.")
+
+    parsed_preds: list[list[LabeledBox]] = []
+    parsed_clean_flags: list[bool] = []
+    norm_gts: list[list[LabeledBox]] = []
+    for idx in range(n):
+        valid_classes = task_classes_per_image[idx]
+        preds, clean = parse_labeled_boxes(raw_predictions[idx], valid_classes=valid_classes)
+        parsed_preds.append(preds)
+        parsed_clean_flags.append(clean)
+        norm_gts.append(
+            [
+                LabeledBox(
+                    label=normalize_detection_label(g.label, valid_classes=valid_classes),
+                    bbox=g.bbox,
+                    score=g.score,
+                )
+                for g in gt_detections_per_image[idx]
+            ]
+        )
+
+    tot_tp50 = tot_fp50 = tot_fn50 = 0
+    tot_tp75 = tot_fp75 = tot_fn75 = 0
+    iou_sum = 0.0
+    iou_cnt = 0
+    img_cls_tp = img_cls_fp = img_cls_fn = img_cls_tn = 0
+    per_cls_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])  # tp, fp, fn
+    dom_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    dom_indices: dict[str, list[int]] = defaultdict(list)
+    cnt_counts: dict[str, list[int]] = {b: [0, 0, 0] for b in RF_ODV2_COUNT_BUCKETS}
+    sz_tot: dict[str, int] = dict.fromkeys(RF_ODV2_SIZE_BUCKETS, 0)
+    sz_hit50: dict[str, int] = dict.fromkeys(RF_ODV2_SIZE_BUCKETS, 0)
+    sz_hit75: dict[str, int] = dict.fromkeys(RF_ODV2_SIZE_BUCKETS, 0)
+
+    post2025_indices: list[int] = []
+    post2025_counts = [0, 0, 0]
+    aligned_indices: list[int] = []
+    non_aligned_indices: list[int] = []
+    aligned_counts = [0, 0, 0]
+    non_aligned_counts = [0, 0, 0]
+    aligned_bucket_imgs: dict[str, int] = defaultdict(int)
+    non_aligned_bucket_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+
+    total_dup_boxes = 0
+    total_pred_boxes = 0
+    aligned_dup_boxes = 0
+    aligned_pred_boxes = 0
+    non_aligned_dup_boxes = 0
+    non_aligned_pred_boxes = 0
+    loop_collapse_flags: list[float] = []
+    aligned_loop_flags: list[float] = []
+    non_aligned_loop_flags: list[float] = []
+    trunc_flags: list[float] = []
+    early_stop_flags: list[float] = []
+    aligned_early_stop_flags: list[float] = []
+    dense_count_ratios: list[float] = []
+    per_image: list[dict[str, Any]] = []
+
+    for idx in range(n):
+        preds = parsed_preds[idx]
+        gts = norm_gts[idx]
+        meta = metadata_per_image[idx] or {}
+        valid_classes = task_classes_per_image[idx]
+        fin = finish_reasons[idx] if finish_reasons is not None else "stop"
+        t_trunc = bool(thinking_truncated[idx]) if thinking_truncated is not None else False
+
+        pred_by_cls: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+        gt_by_cls: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+        for p in preds:
+            pred_by_cls[p.label].append(p.bbox)
+        for g in gts:
+            gt_by_cls[g.label].append(g.bbox)
+
+        all_classes = set(pred_by_cls) | set(gt_by_cls)
+        img_tp50 = img_fp50 = img_fn50 = 0
+        img_tp75 = img_fp75 = img_fn75 = 0
+        img_iou_sum = 0.0
+        img_iou_cnt = 0
+        img_sz_tot = dict.fromkeys(RF_ODV2_SIZE_BUCKETS, 0)
+        img_sz_hit50 = dict.fromkeys(RF_ODV2_SIZE_BUCKETS, 0)
+
+        for cls in all_classes:
+            p_boxes = pred_by_cls.get(cls, [])
+            g_boxes = gt_by_cls.get(cls, [])
+            m50 = _match_boxes_hungarian_fast(p_boxes, g_boxes, iou_threshold=DEFAULT_IOU_THRESHOLD)
+            m75 = _match_boxes_hungarian_fast(p_boxes, g_boxes, iou_threshold=TIGHT_IOU_THRESHOLD)
+            img_tp50 += m50.tp
+            img_fp50 += m50.fp
+            img_fn50 += m50.fn
+            img_tp75 += m75.tp
+            img_fp75 += m75.fp
+            img_fn75 += m75.fn
+            img_iou_sum += m50.mean_matched_iou * float(m50.tp)
+            img_iou_cnt += m50.tp
+            per_cls_counts[cls][0] += m50.tp
+            per_cls_counts[cls][1] += m50.fp
+            per_cls_counts[cls][2] += m50.fn
+            for gbox, h50, h75 in zip(g_boxes, m50.matched_gt_flags, m75.matched_gt_flags, strict=True):
+                sb = resolve_rf_odv2_size_bucket(gbox)
+                sz_tot[sb] += 1
+                img_sz_tot[sb] += 1
+                if h50:
+                    sz_hit50[sb] += 1
+                    img_sz_hit50[sb] += 1
+                if h75:
+                    sz_hit75[sb] += 1
+
+        # Image x task_class presence gating for cgF1.
+        for tc in valid_classes:
+            has_gt_c = bool(gt_by_cls.get(tc))
+            has_pr_c = bool(pred_by_cls.get(tc))
+            if has_gt_c and has_pr_c:
+                img_cls_tp += 1
+            elif (not has_gt_c) and has_pr_c:
+                img_cls_fp += 1
+            elif has_gt_c and (not has_pr_c):
+                img_cls_fn += 1
+            else:
+                img_cls_tn += 1
+
+        tot_tp50 += img_tp50
+        tot_fp50 += img_fp50
+        tot_fn50 += img_fn50
+        tot_tp75 += img_tp75
+        tot_fp75 += img_fp75
+        tot_fn75 += img_fn75
+        iou_sum += img_iou_sum
+        iou_cnt += img_iou_cnt
+
+        domain = str(meta.get("domain") or "unknown")
+        count_bucket = str(meta.get("count_bucket") or resolve_rf_odv2_count_bucket(len(gts)))
+        tier = str(meta.get("tier") or "")
+        is_aligned = bool(meta.get("stress_axis_aligned", False))
+
+        dom_counts[domain][0] += img_tp50
+        dom_counts[domain][1] += img_fp50
+        dom_counts[domain][2] += img_fn50
+        dom_indices[domain].append(idx)
+        if count_bucket in cnt_counts:
+            cnt_counts[count_bucket][0] += img_tp50
+            cnt_counts[count_bucket][1] += img_fp50
+            cnt_counts[count_bucket][2] += img_fn50
+        if tier == "tier1_post_2025":
+            post2025_indices.append(idx)
+            post2025_counts[0] += img_tp50
+            post2025_counts[1] += img_fp50
+            post2025_counts[2] += img_fn50
+
+        collapse = detect_repetition_collapse(
+            raw_predictions[idx],
+            preds,
+            parsed_clean=parsed_clean_flags[idx],
+            finish_reason=fin,
+            thinking_truncated=t_trunc,
+        )
+        num_gt = len(gts)
+        num_pred = len(preds)
+        count_ratio = float(num_pred) / float(max(num_gt, 1))
+        early_stop = bool(num_gt >= 15 and num_pred < 0.30 * num_gt and not collapse["truncated"])
+
+        total_dup_boxes += collapse["dup_box_count"]
+        total_pred_boxes += num_pred
+        loop_collapse_flags.append(1.0 if collapse["loop_collapse"] else 0.0)
+        trunc_flags.append(1.0 if collapse["truncated"] else 0.0)
+        if num_gt >= 15:
+            early_stop_flags.append(1.0 if early_stop else 0.0)
+            dense_count_ratios.append(count_ratio)
+
+        if is_aligned:
+            aligned_indices.append(idx)
+            aligned_counts[0] += img_tp50
+            aligned_counts[1] += img_fp50
+            aligned_counts[2] += img_fn50
+            aligned_dup_boxes += collapse["dup_box_count"]
+            aligned_pred_boxes += num_pred
+            aligned_loop_flags.append(1.0 if collapse["loop_collapse"] else 0.0)
+            aligned_bucket_imgs[count_bucket] += 1
+            if num_gt >= 15:
+                aligned_early_stop_flags.append(1.0 if early_stop else 0.0)
+        else:
+            non_aligned_indices.append(idx)
+            non_aligned_counts[0] += img_tp50
+            non_aligned_counts[1] += img_fp50
+            non_aligned_counts[2] += img_fn50
+            non_aligned_dup_boxes += collapse["dup_box_count"]
+            non_aligned_pred_boxes += num_pred
+            non_aligned_loop_flags.append(1.0 if collapse["loop_collapse"] else 0.0)
+            non_aligned_bucket_counts[count_bucket][0] += img_tp50
+            non_aligned_bucket_counts[count_bucket][1] += img_fp50
+            non_aligned_bucket_counts[count_bucket][2] += img_fn50
+
+        img_prec50, img_rec50, img_f1_50 = _precision_recall_f1(img_tp50, img_fp50, img_fn50)
+        per_image.append(
+            {
+                "tp": img_tp50,
+                "fp": img_fp50,
+                "fn": img_fn50,
+                "tp_75": img_tp75,
+                "fp_75": img_fp75,
+                "fn_75": img_fn75,
+                "precision_50": img_prec50,
+                "recall_50": img_rec50,
+                "f1_50": img_f1_50,
+                "mean_matched_iou": (img_iou_sum / float(img_iou_cnt)) if img_iou_cnt > 0 else 0.0,
+                "parsed_clean": parsed_clean_flags[idx],
+                "num_gt": num_gt,
+                "num_pred": num_pred,
+                "count_ratio": count_ratio,
+                "dup_box_count": collapse["dup_box_count"],
+                "dup_box_rate": collapse["dup_box_rate"],
+                "max_repeated_box_run": collapse["max_repeated_box_run"],
+                "loop_collapse": collapse["loop_collapse"],
+                "truncated": collapse["truncated"],
+                "early_stop": early_stop,
+                "size_hits_50": img_sz_hit50,
+                "size_totals": img_sz_tot,
+                "pred_detections": [{"label": p.label, "bbox": list(p.bbox)} for p in preds],
+                "pred_boxes": [list(p.bbox) for p in preds],
+                "target": [{"label": g.label, "bbox": list(g.bbox)} for g in gts],
+            }
+        )
+
+    prec50, rec50, f1_50 = _precision_recall_f1(tot_tp50, tot_fp50, tot_fn50)
+    prec75, rec75, f1_75 = _precision_recall_f1(tot_tp75, tot_fp75, tot_fn75)
+    il_mcc = compute_il_mcc(img_cls_tp, img_cls_fp, img_cls_fn, img_cls_tn)
+    cg_f1 = max(0.0, il_mcc) * f1_50
+
+    cls_f1s = [
+        _precision_recall_f1(tp, fp, fn)[2]
+        for tp, fp, fn in per_cls_counts.values()
+        if (tp + fn) > 0
+    ]
+    overall_map = _compute_multiclass_map(list(range(n)), parsed_preds, norm_gts)
+
+    summary: dict[str, float] = {
+        "map50": overall_map["map50"],
+        "map75": overall_map["map75"],
+        "map50_95": overall_map["map50_95"],
+        "f1_50": f1_50,
+        "f1_75": f1_75,
+        "macro_f1_50": float(np.mean(cls_f1s)) if cls_f1s else 0.0,
+        "precision_50": prec50,
+        "recall_50": rec50,
+        "precision_75": prec75,
+        "recall_75": rec75,
+        "cg_f1": cg_f1,
+        "il_mcc": il_mcc,
+        "mean_matched_iou": (iou_sum / float(iou_cnt)) if iou_cnt > 0 else 0.0,
+        "parse_rate": float(np.mean([1.0 if ok else 0.0 for ok in parsed_clean_flags])) if n > 0 else 0.0,
+        "dup_box_rate": (float(total_dup_boxes) / float(total_pred_boxes)) if total_pred_boxes > 0 else 0.0,
+        "loop_collapse_rate": float(np.mean(loop_collapse_flags)) if loop_collapse_flags else 0.0,
+        "truncation_rate": float(np.mean(trunc_flags)) if trunc_flags else 0.0,
+        "early_stop_rate": float(np.mean(early_stop_flags)) if early_stop_flags else 0.0,
+        "early_stop_count_ratio": float(np.mean(dense_count_ratios)) if dense_count_ratios else 0.0,
+        "n": float(n),
+    }
+
+    for dom, (tp, fp, fn) in sorted(dom_counts.items()):
+        _, d_rec, d_f1 = _precision_recall_f1(tp, fp, fn)
+        d_map = _compute_multiclass_map(dom_indices[dom], parsed_preds, norm_gts, thresholds=(0.50,))
+        summary[f"map50_dom_{dom}"] = d_map["map50"]
+        summary[f"f1_50_dom_{dom}"] = d_f1
+        summary[f"recall_50_dom_{dom}"] = d_rec
+
+    for cb in RF_ODV2_COUNT_BUCKETS:
+        slug = RF_ODV2_COUNT_SLUGS[cb]
+        tp, fp, fn = cnt_counts[cb]
+        _, c_rec, c_f1 = _precision_recall_f1(tp, fp, fn)
+        summary[f"f1_50_cnt_{slug}"] = c_f1
+        summary[f"recall_50_cnt_{slug}"] = c_rec
+
+    for sb in RF_ODV2_SIZE_BUCKETS:
+        slug = RF_ODV2_SIZE_SLUGS[sb]
+        denom = sz_tot[sb]
+        summary[f"recall_50_sz_{slug}"] = (float(sz_hit50[sb]) / float(denom)) if denom > 0 else 0.0
+        summary[f"recall_75_sz_{slug}"] = (float(sz_hit75[sb]) / float(denom)) if denom > 0 else 0.0
+        summary[f"n_gt_sz_{slug}"] = float(denom)
+
+    if post2025_indices:
+        p25_map = _compute_multiclass_map(post2025_indices, parsed_preds, norm_gts, thresholds=(0.50,))
+        _, p25_rec, p25_f1 = _precision_recall_f1(*post2025_counts)
+        summary["map50_post_2025"] = p25_map["map50"]
+        summary["f1_50_post_2025"] = p25_f1
+        summary["recall_50_post_2025"] = p25_rec
+
+    if aligned_indices:
+        al_map = _compute_multiclass_map(aligned_indices, parsed_preds, norm_gts, thresholds=(0.50,))
+        _, al_rec, al_f1 = _precision_recall_f1(*aligned_counts)
+        summary["map50_axis_aligned"] = al_map["map50"]
+        summary["f1_50_axis_aligned"] = al_f1
+        summary["recall_50_axis_aligned"] = al_rec
+        summary["loop_collapse_rate_axis_aligned"] = float(np.mean(aligned_loop_flags))
+        summary["dup_box_rate_axis_aligned"] = (
+            float(aligned_dup_boxes) / float(aligned_pred_boxes) if aligned_pred_boxes > 0 else 0.0
+        )
+        summary["early_stop_rate_axis_aligned"] = (
+            float(np.mean(aligned_early_stop_flags)) if aligned_early_stop_flags else 0.0
+        )
+
+    if non_aligned_indices:
+        na_map = _compute_multiclass_map(non_aligned_indices, parsed_preds, norm_gts, thresholds=(0.50,))
+        _, na_rec, na_f1 = _precision_recall_f1(*non_aligned_counts)
+        summary["map50_non_aligned"] = na_map["map50"]
+        summary["f1_50_non_aligned"] = na_f1
+        summary["recall_50_non_aligned"] = na_rec
+        summary["loop_collapse_rate_non_aligned"] = float(np.mean(non_aligned_loop_flags))
+        summary["dup_box_rate_non_aligned"] = (
+            float(non_aligned_dup_boxes) / float(non_aligned_pred_boxes) if non_aligned_pred_boxes > 0 else 0.0
+        )
+
+        # Count-bucket-matched non-aligned weighted mean matching the axis-aligned density distribution.
+        matched_w = 0.0
+        matched_f1_sum = 0.0
+        matched_rec_sum = 0.0
+        for cb, weight in aligned_bucket_imgs.items():
+            tp, fp, fn = non_aligned_bucket_counts.get(cb, [0, 0, 0])
+            if (tp + fn) > 0:
+                _, b_rec, b_f1 = _precision_recall_f1(tp, fp, fn)
+                matched_f1_sum += float(weight) * b_f1
+                matched_rec_sum += float(weight) * b_rec
+                matched_w += float(weight)
+        if matched_w > 0.0:
+            summary["f1_50_non_aligned_count_matched"] = matched_f1_sum / matched_w
+            summary["recall_50_non_aligned_count_matched"] = matched_rec_sum / matched_w
+
+    return summary, per_image

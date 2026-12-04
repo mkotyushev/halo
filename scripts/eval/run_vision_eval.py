@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import random
 import time
 from collections import defaultdict
@@ -14,18 +13,25 @@ from typing import Any
 
 import numpy as np
 import torch
-from peft import PeftModel
-from transformers import AutoProcessor
 
 from halo.log import configure_cli_logging
-from halo.model_loading.dtype import DTYPE_BY_NAME
-from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
 from scripts.cli_arguments import add_dtype_arg, add_hub_source_args, add_trust_remote_code_arg
+from scripts.eval.openai_client import OpenAIEvalClient, PredictionResult
+from scripts.eval.serve_halo_openai import load_halo_vlm
+from scripts.eval.thinking import (
+    ThinkingPolicy,
+    compose_system_prompt,
+    ends_with_open_thinking,
+    extract_thinking,
+    resolve_task_max_tokens,
+    resolve_thinking_policy,
+)
 from scripts.eval.vision_benchmarks import (
     ALL_BUILTIN_TASKS,
     DEFAULT_MAX_IMAGE_SIDE,
     RETENTION_TASKS,
+    RF_ODV2_DEFAULT_MAX_IMAGE_SIDE,
+    RF_ODV2_TASKS,
     TASK_MAX_NEW_TOKENS,
     TIER1_TASKS,
     TIER2_TASKS,
@@ -33,8 +39,10 @@ from scripts.eval.vision_benchmarks import (
     load_task_items,
 )
 from scripts.eval.vision_metrics import (
+    check_ifeval_instruction,
     compute_anls,
     parse_boxes,
+    parse_count,
     score_coco_det_dataset,
     score_counting,
     score_grounding,
@@ -43,6 +51,7 @@ from scripts.eval.vision_metrics import (
     score_mcq,
     score_ocrbench,
     score_realworldqa,
+    score_rf_odv2_dataset,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +70,8 @@ TASK_PRIMARY_METRIC: dict[str, str] = {
     "behavior_ground": "acc50",
     "behavior_vqa": "accuracy",
     "fresh_docs": "score",
+    "rf_odv2_local": "map50",
+    "rf_odv2_local_rot35": "map50",
     "mmmu": "accuracy",
     "realworldqa": "accuracy",
     "mmlu_pro": "accuracy",
@@ -72,27 +83,114 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Build and parse CLI arguments for the two-tier vision evaluation harness."""
     parser = argparse.ArgumentParser(
         description="Evaluate a Halo-compatible VLM on Tier-1 perception, Tier-2 post-Feb-2026 spatial, "
-        "and general retention benchmarks with zero extra dependencies."
+        "and general retention benchmarks over an OpenAI-compatible API (default) or native Halo HF loader."
     )
     add_hub_source_args(
         parser,
-        source="Model checkpoint to evaluate",
+        source="Model checkpoint or API model ID to evaluate",
         default="mistralai/Ministral-3-8B-Instruct-2512-BF16",
     )
-    add_dtype_arg(parser, help="Compute dtype for model inference (default: %(default)s).")
+    add_dtype_arg(parser, help="Compute dtype for local HF backend inference (default: %(default)s).")
     add_trust_remote_code_arg(parser, default=False)
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="openai",
+        choices=["openai", "hf"],
+        help="Inference backend: 'openai' (default, OpenAI-compatible server/API) or 'hf' (in-process Halo loader).",
+    )
+    parser.add_argument(
+        "--api_base",
+        type=str,
+        default="http://127.0.0.1:8000/v1",
+        help="Base URL for --backend=openai (e.g. local serve_halo_openai.py, OpenRouter, Nebius).",
+    )
+    parser.add_argument(
+        "--api_key_env",
+        type=str,
+        default=None,
+        help="Optional env var name holding the API key (auto-inferred from --api_base when omitted).",
+    )
+    parser.add_argument(
+        "--api_model",
+        type=str,
+        default=None,
+        help="Optional model ID sent to the OpenAI-compatible API when it differs from --model_id.",
+    )
+    parser.add_argument(
+        "--provider_order",
+        type=str,
+        default=None,
+        help="Comma-separated OpenRouter provider slugs to pin (e.g. 'cerebras/fp16' or 'darkbloom/nvfp4').",
+    )
+    parser.add_argument(
+        "--allow_fallbacks",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow OpenRouter fallback providers when --provider_order is set (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--image_encoding",
+        type=str,
+        default="auto",
+        choices=["auto", "png", "jpeg"],
+        help="Image encoding sent to --backend=openai ('auto' uses PNG on localhost, JPEG-95 remotely).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Concurrent request workers for vision tasks under --backend=openai (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--text_concurrency",
+        type=int,
+        default=8,
+        help="Concurrent request workers for text-only tasks under --backend=openai (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--thinking_mode",
+        type=str,
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Reasoning mode policy ('auto' follows model family default; 'on'/'off' forces toggleable models).",
+    )
+    parser.add_argument(
+        "--reasoning_effort",
+        type=str,
+        default=None,
+        help="Optional reasoning effort hint (e.g. 'none', 'low', 'medium', 'high', 'xhigh').",
+    )
+    parser.add_argument(
+        "--thinking_max_tokens",
+        type=int,
+        default=1536,
+        help="Extra completion token budget added per task when thinking is enabled (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--thinking_budget",
+        type=int,
+        default=512,
+        help="Soft cap on thinking tokens before forcing close-think tag on local Halo server (0 disables; default: %(default)s).",
+    )
+    parser.add_argument(
+        "--run_label",
+        type=str,
+        default=None,
+        help="Optional human-readable label stored in summary.json for dashboard display.",
+    )
     parser.add_argument(
         "--adapter_dir",
         type=str,
         default=None,
-        help="Optional PEFT LoRA adapter directory to load onto --model_id before evaluation.",
+        help="Optional PEFT LoRA adapter directory to load onto --model_id under --backend=hf.",
     )
     parser.add_argument(
         "--attn_implementation",
         type=str,
-        default="sdpa",
-        choices=["sdpa", "eager", "flash_attention_2"],
-        help="Attention backend passed to the model loader (default: %(default)s).",
+        default="auto",
+        choices=["auto", "sdpa", "eager", "flash_attention_2"],
+        help="Attention backend passed to the local HF model loader (default: %(default)s).",
     )
     parser.add_argument(
         "--tasks",
@@ -107,6 +205,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional public Hub dataset ID or local Parquet path for the Tier-2 fresh_docs task.",
     )
     parser.add_argument(
+        "--rf_odv2_dataset",
+        type=str,
+        default=None,
+        help="Optional local Parquet path, exports dir, or Hub ID for the curated rf_odv2_local task.",
+    )
+    parser.add_argument(
+        "--rf_odv2_rot_dataset",
+        type=str,
+        default=None,
+        help="Optional 35-deg rotated ablation Parquet path for rf_odv2_local_rot35 (auto-inferred from --rf_odv2_dataset if omitted).",
+    )
+    parser.add_argument(
+        "--rf_odv2_max_image_side",
+        type=int,
+        default=RF_ODV2_DEFAULT_MAX_IMAGE_SIDE,
+        help="Maximum longest edge in pixels for rf_odv2_local tasks so <1%% small objects stay legible (default: %(default)s).",
+    )
+    parser.add_argument(
         "--max_samples_per_task",
         type=int,
         default=None,
@@ -116,13 +232,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--batch_size",
         type=int,
         default=4,
-        help="Batch size for multimodal vision tasks (default: %(default)s).",
+        help="Batch size for multimodal vision tasks under --backend=hf (default: %(default)s).",
     )
     parser.add_argument(
         "--text_batch_size",
         type=int,
         default=8,
-        help="Batch size for pure-text retention tasks (default: %(default)s).",
+        help="Batch size for pure-text retention tasks under --backend=hf (default: %(default)s).",
     )
     parser.add_argument(
         "--seeds",
@@ -169,7 +285,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def resolve_task_list(tasks_arg: str, *, has_fresh_dataset: bool) -> list[str]:
+def resolve_task_list(
+    tasks_arg: str,
+    *,
+    has_fresh_dataset: bool,
+    has_rf_odv2_dataset: bool = False,
+) -> list[str]:
     """Expand preset task groups and deduplicate while preserving order."""
     tokens = [tok.strip() for tok in tasks_arg.split(",") if tok.strip()]
     expanded: list[str] = []
@@ -178,12 +299,16 @@ def resolve_task_list(tasks_arg: str, *, has_fresh_dataset: bool) -> list[str]:
             expanded.extend(ALL_BUILTIN_TASKS)
             if has_fresh_dataset:
                 expanded.append("fresh_docs")
+            if has_rf_odv2_dataset:
+                expanded.append("rf_odv2_local")
         elif tok == "tier1":
             expanded.extend(TIER1_TASKS)
         elif tok == "tier2":
             expanded.extend(TIER2_TASKS)
             if has_fresh_dataset:
                 expanded.append("fresh_docs")
+            if has_rf_odv2_dataset:
+                expanded.append("rf_odv2_local")
         elif tok == "retention":
             expanded.extend(RETENTION_TASKS)
         else:
@@ -205,37 +330,14 @@ def load_eval_model(
     adapter_dir: str | None,
 ) -> tuple[torch.nn.Module, Any]:
     """Load and finalize a VLM checkpoint (and optional PEFT adapter) through Halo's verified loader."""
-    dtype = DTYPE_BY_NAME[dtype_name]
-    config = resolve_build_config(model_id, revision=revision, trust_remote_code=trust_remote_code)
-    resolved_attn = apply_family_patches(config, attn_implementation)
-    model = auto_load_model(
+    model, processor, _ = load_halo_vlm(
         model_id,
         revision=revision,
-        config=config,
-        dtype=dtype,
-        attn_implementation=resolved_attn,
-        device_map="cuda" if torch.cuda.is_available() else "cpu",
+        dtype_name=dtype_name,
+        attn_implementation=attn_implementation,
         trust_remote_code=trust_remote_code,
+        adapter_dir=adapter_dir,
     )
-    finalize_loaded_model(model)
-    if adapter_dir is not None:
-        logger.info("Loading PEFT adapter from %s", adapter_dir)
-        model = PeftModel.from_pretrained(model, adapter_dir)
-        model = model.merge_and_unload()
-    model.eval()
-    processor_src = adapter_dir if adapter_dir and os.path.isfile(os.path.join(adapter_dir, "processor_config.json")) else model_id
-    processor = AutoProcessor.from_pretrained(
-        processor_src,
-        revision=None if processor_src == adapter_dir else revision,
-        trust_remote_code=trust_remote_code,
-    )
-    tokenizer = getattr(processor, "tokenizer", processor)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
-    image_processor = getattr(processor, "image_processor", None)
-    if image_processor is not None and hasattr(image_processor, "do_pad") and image_processor.do_pad is None:
-        image_processor.do_pad = True
     return model, processor
 
 
@@ -257,26 +359,32 @@ def _set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _generate_batch(
+def _generate_batch_hf(
     model: torch.nn.Module,
     processor: Any,
     batch: list[EvalItem],
     *,
     system_prompt: str,
+    thinking_policy: ThinkingPolicy,
     max_new_tokens: int,
     temperature: float,
     top_p: float,
-) -> list[str]:
-    """Run batched generation for either pure-text or multimodal items."""
+) -> list[PredictionResult]:
+    """Run batched in-process generation for either pure-text or multimodal items."""
     tokenizer = getattr(processor, "tokenizer", processor)
-    rendered_texts = [
-        processor.apply_chat_template(
-            _build_chat_messages(item, system_prompt),
-            add_generation_prompt=True,
-            tokenize=False,
-        )
-        for item in batch
-    ]
+    full_system = compose_system_prompt(system_prompt, thinking_policy)
+    tmpl_kwargs: dict[str, Any] = {"add_generation_prompt": True, "tokenize": False}
+    if thinking_policy.template_kwargs:
+        tmpl_kwargs.update(thinking_policy.template_kwargs)
+
+    rendered_texts: list[str] = []
+    for item in batch:
+        msgs = _build_chat_messages(item, full_system)
+        try:
+            rendered_texts.append(str(processor.apply_chat_template(msgs, **tmpl_kwargs)))
+        except TypeError:
+            rendered_texts.append(str(processor.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)))
+
     has_images = any(bool(item.images) for item in batch)
     if has_images:
         nested_images = [item.images for item in batch]
@@ -302,6 +410,13 @@ def _generate_batch(
         else:
             moved[key] = val
 
+    attention_mask = moved.get("attention_mask")
+    prompt_lengths = (
+        [int(attention_mask[i].sum().item()) for i in range(len(batch))]
+        if isinstance(attention_mask, torch.Tensor)
+        else [int(moved["input_ids"].shape[1])] * len(batch)
+    )
+
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_new_tokens,
         "pad_token_id": tokenizer.pad_token_id,
@@ -314,47 +429,110 @@ def _generate_batch(
     with torch.inference_mode():
         output_ids = model.generate(**moved, **gen_kwargs)
 
-    prompt_len = moved["input_ids"].shape[1]
-    completions = output_ids[:, prompt_len:]
-    return [text.strip() for text in tokenizer.batch_decode(completions, skip_special_tokens=True)]
+    prompt_len = int(moved["input_ids"].shape[1])
+    pad_id = tokenizer.pad_token_id
+    eos_set: set[int] = set()
+    for src in (tokenizer.eos_token_id, getattr(getattr(model, "generation_config", None), "eos_token_id", None)):
+        if isinstance(src, (list, tuple, set)):
+            eos_set.update(int(x) for x in src if x is not None)
+        elif src is not None:
+            eos_set.add(int(src))
+
+    results: list[PredictionResult] = []
+    for idx in range(len(batch)):
+        comp_list = output_ids[idx, prompt_len:].tolist()
+        non_pad = [tok for tok in comp_list if pad_id is None or tok != pad_id]
+        ended_with_eos = bool(non_pad) and non_pad[-1] in eos_set
+        finish_reason = "length" if (len(non_pad) >= max_new_tokens and not ended_with_eos) else "stop"
+        raw_text = tokenizer.decode(non_pad, skip_special_tokens=False)
+        extracted = extract_thinking(raw_text, prefilled_thinking=ends_with_open_thinking(rendered_texts[idx]))
+        results.append(
+            PredictionResult(
+                text=extracted.content,
+                reasoning=extracted.reasoning,
+                thinking_truncated=extracted.truncated or (finish_reason == "length" and not extracted.content),
+                finish_reason=finish_reason,
+                prompt_tokens=prompt_lengths[idx],
+                completion_tokens=len(non_pad),
+            )
+        )
+    return results
 
 
-def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tuple[dict[str, float], list[dict[str, Any]]]:
-    """Compute task-level metrics and per-item audit records."""
+def _audit_extras(item: EvalItem, pred: PredictionResult) -> dict[str, Any]:
+    """Build shared per-item diagnostics fields stored alongside task-specific metrics."""
+    return {
+        "prompt": item.prompt,
+        "reasoning": pred.reasoning,
+        "thinking_truncated": pred.thinking_truncated,
+        "budget_forced": pred.budget_forced,
+        "finish_reason": pred.finish_reason,
+        "prompt_tokens": pred.prompt_tokens,
+        "completion_tokens": pred.completion_tokens,
+    }
+
+
+def _score_task(
+    task: str,
+    items: list[EvalItem],
+    predictions: list[PredictionResult],
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Compute task-level metrics and enriched per-item audit records."""
     records: list[dict[str, Any]] = []
+    truncated_flags = [1.0 if p.thinking_truncated else 0.0 for p in predictions]
+    reasoning_chars = [float(len(p.reasoning)) for p in predictions]
+    completion_tokens = [float(p.completion_tokens) for p in predictions]
+
+    def _with_gen_stats(summary: dict[str, float]) -> dict[str, float]:
+        if predictions:
+            summary["thinking_truncated_rate"] = float(np.mean(truncated_flags))
+            summary["avg_reasoning_chars"] = float(np.mean(reasoning_chars))
+            summary["avg_completion_tokens"] = float(np.mean(completion_tokens))
+        return summary
+
     if task in ("refcoco_m", "behavior_ground"):
         pred_boxes_first: list[tuple[float, float, float, float] | None] = []
         gt_boxes_all: list[tuple[float, float, float, float]] = []
         for item, pred in zip(items, predictions, strict=True):
-            boxes = parse_boxes(pred)
+            boxes = parse_boxes(pred.text)
             first_box = boxes[0] if boxes else None
             pred_boxes_first.append(first_box)
             gt_boxes_all.append(item.target)
-            sc = score_grounding(pred, item.target)
+            sc = score_grounding(pred.text, item.target)
             records.append(
                 {
                     "id": item.item_id,
-                    "prediction": pred,
+                    "prediction": pred.text,
                     "pred_box": list(first_box) if first_box is not None else None,
                     "target": list(item.target),
                     "metrics": sc,
                     "metadata": item.metadata,
+                    **_audit_extras(item, pred),
                 }
             )
         summary = score_grounding_dataset(pred_boxes_first, gt_boxes_all)
-        return summary, records
+        return _with_gen_stats(summary), records
 
     if task == "countbench":
         exact: list[float] = []
         abs_err: list[float] = []
         parsed_flags = []
         for item, pred in zip(items, predictions, strict=True):
-            sc = score_counting(pred, int(item.target))
+            sc = score_counting(pred.text, int(item.target))
+            parsed_val = parse_count(pred.text)
             exact.append(sc["exact_match"])
             abs_err.append(sc["abs_error"])
             parsed_flags.append(sc["parsed"])
             records.append(
-                {"id": item.item_id, "prediction": pred, "target": int(item.target), "metrics": sc}
+                {
+                    "id": item.item_id,
+                    "prediction": pred.text,
+                    "parsed_count": parsed_val,
+                    "target": int(item.target),
+                    "metrics": sc,
+                    "metadata": item.metadata,
+                    **_audit_extras(item, pred),
+                }
             )
         summary = {
             "exact_match": float(np.mean(exact)) if exact else 0.0,
@@ -362,10 +540,10 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
             "parse_rate": float(np.mean(parsed_flags)) if parsed_flags else 0.0,
             "n": float(len(items)),
         }
-        return summary, records
+        return _with_gen_stats(summary), records
 
     if task == "coco_det":
-        pred_boxes_per_query = [parse_boxes(pred) for pred in predictions]
+        pred_boxes_per_query = [parse_boxes(pred.text) for pred in predictions]
         gt_boxes_per_query = [[] if item.metadata.get("is_absent") else list(item.target) for item in items]
         is_absent_per_query = [bool(item.metadata.get("is_absent")) for item in items]
         summary, per_query = score_coco_det_dataset(
@@ -377,30 +555,32 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
             records.append(
                 {
                     "id": item.item_id,
-                    "prediction": pred,
+                    "prediction": pred.text,
                     "pred_boxes": [list(b) for b in pred_boxes],
                     "target": [list(b) for b in gt_boxes],
                     **detail,
                     "metadata": item.metadata,
+                    **_audit_extras(item, pred),
                 }
             )
-        return summary, records
+        return _with_gen_stats(summary), records
 
     if task == "ocrbench":
         accs: list[float] = []
         for item, pred in zip(items, predictions, strict=True):
-            sc = score_ocrbench(pred, item.target, dataset_name=str(item.metadata.get("dataset", "")))
+            sc = score_ocrbench(pred.text, item.target, dataset_name=str(item.metadata.get("dataset", "")))
             accs.append(sc["accuracy"])
             records.append(
                 {
                     "id": item.item_id,
-                    "prediction": pred,
+                    "prediction": pred.text,
                     "target": item.target,
                     "metrics": sc,
                     "metadata": item.metadata,
+                    **_audit_extras(item, pred),
                 }
             )
-        return {"accuracy": float(np.mean(accs)) if accs else 0.0, "n": float(len(items))}, records
+        return _with_gen_stats({"accuracy": float(np.mean(accs)) if accs else 0.0, "n": float(len(items))}), records
 
     if task in ("cvbench", "behavior_vqa", "mmmu", "mmlu_pro"):
         accs = []
@@ -408,7 +588,7 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
         by_subset: dict[str, list[float]] = defaultdict(list)
         for item, pred in zip(items, predictions, strict=True):
             valid_letters = str(item.metadata.get("valid_letters", "ABCDEFGHIJ"))
-            sc = score_mcq(pred, str(item.target), valid_letters=valid_letters)
+            sc = score_mcq(pred.text, str(item.target), valid_letters=valid_letters)
             accs.append(sc["accuracy"])
             parsed_flags.append(sc["parsed"])
             if "subset" in item.metadata:
@@ -416,10 +596,11 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
             records.append(
                 {
                     "id": item.item_id,
-                    "prediction": pred,
+                    "prediction": pred.text,
                     "target": str(item.target),
                     "metrics": sc,
                     "metadata": item.metadata,
+                    **_audit_extras(item, pred),
                 }
             )
         summary = {
@@ -429,57 +610,147 @@ def _score_task(task: str, items: list[EvalItem], predictions: list[str]) -> tup
         }
         for sub_name, sub_vals in sorted(by_subset.items()):
             summary[f"accuracy_{sub_name.lower()}"] = float(np.mean(sub_vals))
-        return summary, records
+        return _with_gen_stats(summary), records
 
     if task == "realworldqa":
         accs = []
         for item, pred in zip(items, predictions, strict=True):
-            sc = score_realworldqa(pred, str(item.target), question=str(item.metadata.get("question", "")))
+            sc = score_realworldqa(pred.text, str(item.target), question=str(item.metadata.get("question", "")))
             accs.append(sc["accuracy"])
-            records.append({"id": item.item_id, "prediction": pred, "target": str(item.target), "metrics": sc})
-        return {"accuracy": float(np.mean(accs)) if accs else 0.0, "n": float(len(items))}, records
+            records.append(
+                {
+                    "id": item.item_id,
+                    "prediction": pred.text,
+                    "target": str(item.target),
+                    "metrics": sc,
+                    "metadata": item.metadata,
+                    **_audit_extras(item, pred),
+                }
+            )
+        return _with_gen_stats({"accuracy": float(np.mean(accs)) if accs else 0.0, "n": float(len(items))}), records
 
     if task == "ifeval":
         prompt_strict: list[float] = []
         inst_strict: list[float] = []
         for item, pred in zip(items, predictions, strict=True):
-            sc = score_ifeval_row(
-                pred,
-                item.target["instruction_id_list"],
-                item.target["kwargs"],
-            )
+            inst_ids = list(item.target["instruction_id_list"])
+            kw_list = list(item.target["kwargs"])
+            sc = score_ifeval_row(pred.text, inst_ids, kw_list)
+            per_inst = [
+                {"instruction_id": iid, "passed": check_ifeval_instruction(pred.text, iid, kw)}
+                for iid, kw in zip(inst_ids, kw_list, strict=True)
+            ]
             prompt_strict.append(sc["prompt_strict"])
             inst_strict.append(sc["instruction_strict"])
-            records.append({"id": item.item_id, "prediction": pred, "metrics": sc})
-        return {
+            records.append(
+                {
+                    "id": item.item_id,
+                    "prediction": pred.text,
+                    "target": item.target,
+                    "per_instruction": per_inst,
+                    "metrics": sc,
+                    "metadata": item.metadata,
+                    **_audit_extras(item, pred),
+                }
+            )
+        summary = {
             "prompt_strict": float(np.mean(prompt_strict)) if prompt_strict else 0.0,
             "instruction_strict": float(np.mean(inst_strict)) if inst_strict else 0.0,
             "n": float(len(items)),
-        }, records
+        }
+        return _with_gen_stats(summary), records
+
+    if task in RF_ODV2_TASKS:
+        summary, per_image = score_rf_odv2_dataset(
+            [pred.text for pred in predictions],
+            [list(item.target) for item in items],
+            [list(item.metadata.get("task_classes") or []) for item in items],
+            [item.metadata for item in items],
+            finish_reasons=[pred.finish_reason for pred in predictions],
+            thinking_truncated=[pred.thinking_truncated for pred in predictions],
+        )
+        for item, pred, detail in zip(items, predictions, per_image, strict=True):
+            records.append(
+                {
+                    "id": item.item_id,
+                    "prediction": pred.text,
+                    **detail,
+                    "metadata": item.metadata,
+                    **_audit_extras(item, pred),
+                }
+            )
+        return _with_gen_stats(summary), records
 
     if task == "fresh_docs":
         scores: list[float] = []
         for item, pred in zip(items, predictions, strict=True):
             ttype = str(item.metadata.get("task_type", "anls"))
             if ttype == "count":
-                val = score_counting(pred, int(item.target[0]))["exact_match"]
+                val = score_counting(pred.text, int(item.target[0]))["exact_match"]
             elif ttype == "mcq":
-                val = score_mcq(pred, str(item.target[0]))["accuracy"]
+                val = score_mcq(pred.text, str(item.target[0]))["accuracy"]
             else:
-                val = compute_anls(pred, [str(a) for a in item.target])
+                val = compute_anls(pred.text, [str(a) for a in item.target])
             scores.append(val)
-            records.append({"id": item.item_id, "prediction": pred, "target": item.target, "score": val})
-        return {"score": float(np.mean(scores)) if scores else 0.0, "n": float(len(items))}, records
+            records.append(
+                {
+                    "id": item.item_id,
+                    "prediction": pred.text,
+                    "target": item.target,
+                    "score": val,
+                    "metadata": item.metadata,
+                    **_audit_extras(item, pred),
+                }
+            )
+        return _with_gen_stats({"score": float(np.mean(scores)) if scores else 0.0, "n": float(len(items))}), records
 
     raise ValueError(f"No scorer registered for task {task!r}.")
 
 
+def _compute_rot35_paired_ablation(
+    base_records: list[dict[str, Any]],
+    rot_records: list[dict[str, Any]],
+) -> dict[str, float]:
+    """Compare 0-deg vs 35-deg rotated axis-aligned controls across matched ``source_image_id`` pairs."""
+    base_by_id = {str(r["id"]): r for r in base_records}
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for r_rot in rot_records:
+        src_id = str((r_rot.get("metadata") or {}).get("source_image_id") or "")
+        if src_id and src_id in base_by_id:
+            pairs.append((base_by_id[src_id], r_rot))
+    if not pairs:
+        return {}
+    f1_0 = float(np.mean([float(b.get("f1_50", 0.0)) for b, _ in pairs]))
+    f1_35 = float(np.mean([float(r.get("f1_50", 0.0)) for _, r in pairs]))
+    rec_0 = float(np.mean([float(b.get("recall_50", 0.0)) for b, _ in pairs]))
+    rec_35 = float(np.mean([float(r.get("recall_50", 0.0)) for _, r in pairs]))
+    loop_0 = float(np.mean([1.0 if b.get("loop_collapse") else 0.0 for b, _ in pairs]))
+    loop_35 = float(np.mean([1.0 if r.get("loop_collapse") else 0.0 for _, r in pairs]))
+    dup_0 = float(np.mean([float(b.get("dup_box_rate", 0.0)) for b, _ in pairs]))
+    dup_35 = float(np.mean([float(r.get("dup_box_rate", 0.0)) for _, r in pairs]))
+    return {
+        "n_pairs": float(len(pairs)),
+        "f1_50_0deg": f1_0,
+        "f1_50_35deg": f1_35,
+        "delta_f1_50": f1_35 - f1_0,
+        "recall_50_0deg": rec_0,
+        "recall_50_35deg": rec_35,
+        "delta_recall_50": rec_35 - rec_0,
+        "loop_collapse_0deg": loop_0,
+        "loop_collapse_35deg": loop_35,
+        "delta_loop_collapse": loop_35 - loop_0,
+        "dup_box_rate_0deg": dup_0,
+        "dup_box_rate_35deg": dup_35,
+        "delta_dup_box_rate": dup_35 - dup_0,
+    }
+
+
 def _compute_composites(task_metrics: dict[str, dict[str, float]]) -> dict[str, float]:
-    """Compute unweighted macro-averages for Tier-1, Tier-2 Fresh, and General Retention."""
+    """Compute unweighted macro-averages for Tier-1, Tier-2 Fresh, Retention, Vision, and All-Task Overall."""
     composites: dict[str, float] = {}
     groups = {
         "tier1_perception": TIER1_TASKS,
-        "tier2_fresh": (*TIER2_TASKS, "fresh_docs"),
+        "tier2_fresh": (*TIER2_TASKS, "fresh_docs", "rf_odv2_local"),
         "general_retention": RETENTION_TASKS,
     }
     for group_name, members in groups.items():
@@ -494,6 +765,13 @@ def _compute_composites(task_metrics: dict[str, dict[str, float]]) -> dict[str, 
         composites["vision_overall"] = 0.5 * (composites["tier1_perception"] + composites["tier2_fresh"])
     elif "tier1_perception" in composites:
         composites["vision_overall"] = composites["tier1_perception"]
+    all_primary = [
+        task_metrics[t][TASK_PRIMARY_METRIC[t]]
+        for t in (*ALL_BUILTIN_TASKS, "fresh_docs", "rf_odv2_local")
+        if t in task_metrics and TASK_PRIMARY_METRIC[t] in task_metrics[t]
+    ]
+    if all_primary:
+        composites["all_tasks_avg"] = float(np.mean(all_primary))
     return composites
 
 
@@ -503,7 +781,9 @@ def _aggregate_across_seeds(per_seed: dict[str, dict[str, Any]]) -> dict[str, An
     all_tasks = sorted({task for payload in per_seed.values() for task in payload["tasks"]})
     task_agg: dict[str, dict[str, dict[str, float]]] = {}
     for task in all_tasks:
-        metric_names = sorted({m for payload in per_seed.values() if task in payload["tasks"] for m in payload["tasks"][task]})
+        metric_names = sorted(
+            {m for payload in per_seed.values() if task in payload["tasks"] for m in payload["tasks"][task]}
+        )
         task_agg[task] = {}
         for metric_name in metric_names:
             vals = [payload["tasks"][task][metric_name] for payload in per_seed.values() if task in payload["tasks"]]
@@ -522,6 +802,27 @@ def _aggregate_across_seeds(per_seed: dict[str, dict[str, Any]]) -> dict[str, An
     return {"num_seeds": len(seed_keys), "tasks": task_agg, "composites": comp_agg}
 
 
+def _load_resumed_predictions(pred_path: Path, items: list[EvalItem]) -> list[PredictionResult] | None:
+    """Reload saved PredictionResults when item IDs match the current deterministic slice."""
+    if not pred_path.is_file():
+        return None
+    with open(pred_path, encoding="utf-8") as fh:
+        saved = [json.loads(line) for line in fh if line.strip()]
+    if len(saved) != len(items) or [r.get("id") for r in saved] != [it.item_id for it in items]:
+        return None
+    return [
+        PredictionResult(
+            text=str(r.get("prediction", "")),
+            reasoning=str(r.get("reasoning", "")),
+            thinking_truncated=bool(r.get("thinking_truncated", False)),
+            finish_reason=str(r.get("finish_reason", "stop")),
+            prompt_tokens=int(r.get("prompt_tokens", 0) or 0),
+            completion_tokens=int(r.get("completion_tokens", 0) or 0),
+        )
+        for r in saved
+    ]
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entry point for running two-tier VLM evaluation."""
     configure_cli_logging()
@@ -529,7 +830,11 @@ def main(argv: list[str] | None = None) -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    tasks = resolve_task_list(args.tasks, has_fresh_dataset=bool(args.fresh_dataset))
+    tasks = resolve_task_list(
+        args.tasks,
+        has_fresh_dataset=bool(args.fresh_dataset),
+        has_rf_odv2_dataset=bool(args.rf_odv2_dataset),
+    )
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     if not seeds:
         raise ValueError("--seeds must provide at least one integer seed.")
@@ -538,84 +843,197 @@ def main(argv: list[str] | None = None) -> None:
     task_items: dict[str, list[EvalItem]] = {}
     for task in tasks:
         t0 = time.perf_counter()
+        side_cap = args.rf_odv2_max_image_side if task in RF_ODV2_TASKS else args.max_image_side
         items = load_task_items(
             task,
             max_samples=args.max_samples_per_task,
-            max_image_side=args.max_image_side,
+            max_image_side=side_cap,
             fresh_dataset=args.fresh_dataset,
+            rf_odv2_dataset=args.rf_odv2_dataset,
+            rf_odv2_rot_dataset=args.rf_odv2_rot_dataset,
         )
         task_items[task] = items
         logger.info("Loaded %-16s: %d items (%.1fs)", task, len(items), time.perf_counter() - t0)
 
-    logger.info("Loading model %s (dtype=%s, attn=%s)", args.model_id, args.dtype, args.attn_implementation)
-    model, processor = load_eval_model(
-        args.model_id,
-        revision=args.revision,
-        dtype_name=args.dtype,
-        attn_implementation=args.attn_implementation,
-        trust_remote_code=args.trust_remote_code,
-        adapter_dir=args.adapter_dir,
-    )
+    model: torch.nn.Module | None = None
+    processor: Any = None
+    api_client: OpenAIEvalClient | None = None
+    resolved_api_model = args.api_model or args.model_id
+    chat_template = ""
+
+    if args.backend == "hf":
+        logger.info("Loading model %s via HF backend (dtype=%s, attn=%s)", args.model_id, args.dtype, args.attn_implementation)
+        model, processor = load_eval_model(
+            args.model_id,
+            revision=args.revision,
+            dtype_name=args.dtype,
+            attn_implementation=args.attn_implementation,
+            trust_remote_code=args.trust_remote_code,
+            adapter_dir=args.adapter_dir,
+        )
+        chat_template = str(getattr(processor, "chat_template", "") or "")
+        thinking_policy = resolve_thinking_policy(
+            args.model_id,
+            args.thinking_mode,
+            chat_template=chat_template,
+            reasoning_effort=args.reasoning_effort,
+        )
+    else:
+        thinking_policy = resolve_thinking_policy(
+            resolved_api_model,
+            args.thinking_mode,
+            reasoning_effort=args.reasoning_effort,
+        )
+        provider_order = tuple(
+            p.strip() for p in (args.provider_order or "").split(",") if p.strip()
+        )
+        logger.info(
+            "Using OpenAI-compatible backend: base=%s model=%s thinking=%s (family=%s, effort=%s)",
+            args.api_base,
+            resolved_api_model,
+            thinking_policy.enabled,
+            thinking_policy.family,
+            thinking_policy.api_reasoning_effort,
+        )
+        api_client = OpenAIEvalClient(
+            api_base=args.api_base,
+            model_id=resolved_api_model,
+            thinking_policy=thinking_policy,
+            api_key_env=args.api_key_env,
+            provider_order=provider_order,
+            allow_fallbacks=args.allow_fallbacks,
+            image_encoding=args.image_encoding,
+            thinking_budget=args.thinking_budget if args.thinking_budget > 0 else None,
+        )
 
     per_seed_results: dict[str, dict[str, Any]] = {}
+    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "items": 0, "thinking_truncated": 0}
     t_all = time.perf_counter()
+
     for seed in seeds:
         _set_seed(seed)
         seed_dir = out_dir / f"seed_{seed}"
         seed_dir.mkdir(parents=True, exist_ok=True)
         seed_task_metrics: dict[str, dict[str, float]] = {}
+        seed_task_records: dict[str, list[dict[str, Any]]] = {}
 
         for task in tasks:
             items = task_items[task]
             pred_path = seed_dir / f"{task}.jsonl"
-            preds: list[str] | None = None
+            preds: list[PredictionResult] | None = None
             t_task = time.perf_counter()
-            if args.resume and pred_path.is_file():
-                with open(pred_path, encoding="utf-8") as fh:
-                    saved = [json.loads(line) for line in fh if line.strip()]
-                if len(saved) == len(items) and [r.get("id") for r in saved] == [it.item_id for it in items]:
-                    preds = [str(r["prediction"]) for r in saved]
+
+            if args.resume:
+                preds = _load_resumed_predictions(pred_path, items)
+                if preds is not None:
                     logger.info("[seed=%d] %-16s reusing %d saved predictions from %s", seed, task, len(preds), pred_path)
+
             if preds is None:
                 is_text_only = all(not item.images for item in items)
-                bs = max(1, args.text_batch_size if is_text_only else args.batch_size)
-                max_new = TASK_MAX_NEW_TOKENS.get(task, 128)
-                preds = []
-                for start in range(0, len(items), bs):
-                    batch = items[start : start + bs]
-                    preds.extend(
-                        _generate_batch(
-                            model,
-                            processor,
-                            batch,
-                            system_prompt=args.system_prompt,
-                            max_new_tokens=max_new,
-                            temperature=args.temperature,
-                            top_p=args.top_p,
-                        )
+                max_new = resolve_task_max_tokens(
+                    task,
+                    thinking_enabled=thinking_policy.enabled,
+                    thinking_budget=args.thinking_max_tokens,
+                )
+                per_item_max_new = [
+                    resolve_task_max_tokens(
+                        task,
+                        thinking_enabled=thinking_policy.enabled,
+                        thinking_budget=args.thinking_max_tokens,
+                        base_override=item.max_new_tokens,
                     )
+                    for item in items
+                ]
+                if args.backend == "openai":
+                    assert api_client is not None
+                    conc = args.text_concurrency if is_text_only else args.concurrency
+                    base_answer_cap = TASK_MAX_NEW_TOKENS.get(task, 128)
+                    answer_cap = max(384, base_answer_cap) if thinking_policy.enabled else base_answer_cap
+                    per_item_answer_cap = [
+                        max(384, item.max_new_tokens or base_answer_cap)
+                        if thinking_policy.enabled
+                        else (item.max_new_tokens or base_answer_cap)
+                        for item in items
+                    ]
+                    preds = api_client.generate_task(
+                        items,
+                        task=task,
+                        system_prompt=args.system_prompt,
+                        max_new_tokens=max_new,
+                        answer_max_tokens=answer_cap,
+                        max_new_tokens_per_item=per_item_max_new,
+                        answer_max_tokens_per_item=per_item_answer_cap,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        seed=seed,
+                        concurrency=conc,
+                    )
+                else:
+                    assert model is not None and processor is not None
+                    bs = max(1, args.text_batch_size if is_text_only else args.batch_size)
+                    preds = []
+                    for start in range(0, len(items), bs):
+                        batch = items[start : start + bs]
+                        batch_max = max(per_item_max_new[start : start + bs]) if batch else max_new
+                        preds.extend(
+                            _generate_batch_hf(
+                                model,
+                                processor,
+                                batch,
+                                system_prompt=args.system_prompt,
+                                thinking_policy=thinking_policy,
+                                max_new_tokens=batch_max,
+                                temperature=args.temperature,
+                                top_p=args.top_p,
+                            )
+                        )
+
+            for p in preds:
+                usage_totals["prompt_tokens"] += p.prompt_tokens
+                usage_totals["completion_tokens"] += p.completion_tokens
+                usage_totals["items"] += 1
+                usage_totals["thinking_truncated"] += 1 if p.thinking_truncated else 0
+
             summary, records = _score_task(task, items, preds)
             seed_task_metrics[task] = summary
+            seed_task_records[task] = records
             with open(pred_path, "w", encoding="utf-8") as fh:
                 for rec in records:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             primary_key = TASK_PRIMARY_METRIC[task]
             logger.info(
-                "[seed=%d] %-16s %s=%.4f (n=%d, %.1fs)",
+                "[seed=%d] %-16s %s=%.4f (n=%d, trunc=%.1f%%, %.1fs)",
                 seed,
                 task,
                 primary_key,
                 summary[primary_key],
                 len(items),
+                summary.get("thinking_truncated_rate", 0.0) * 100.0,
                 time.perf_counter() - t_task,
             )
 
         composites = _compute_composites(seed_task_metrics)
-        per_seed_results[str(seed)] = {"tasks": seed_task_metrics, "composites": composites}
+        seed_payload: dict[str, Any] = {"tasks": seed_task_metrics, "composites": composites}
+        if "rf_odv2_local" in seed_task_records and "rf_odv2_local_rot35" in seed_task_records:
+            ablation = _compute_rot35_paired_ablation(
+                seed_task_records["rf_odv2_local"], seed_task_records["rf_odv2_local_rot35"]
+            )
+            if ablation:
+                seed_payload["rf_odv2_rot35_ablation"] = ablation
+        per_seed_results[str(seed)] = seed_payload
 
     aggregate = _aggregate_across_seeds(per_seed_results)
     payload = {
         "model_id": args.model_id,
+        "api_model": resolved_api_model if args.backend == "openai" else None,
+        "run_label": args.run_label,
+        "backend": args.backend,
+        "api_base": args.api_base if args.backend == "openai" else None,
+        "thinking_mode": args.thinking_mode,
+        "thinking_enabled": thinking_policy.enabled,
+        "thinking_family": thinking_policy.family,
+        "reasoning_effort": thinking_policy.api_reasoning_effort,
+        "thinking_max_tokens": args.thinking_max_tokens if thinking_policy.enabled else 0,
         "adapter_dir": args.adapter_dir,
         "revision": args.revision,
         "dtype": args.dtype,
@@ -623,8 +1041,9 @@ def main(argv: list[str] | None = None) -> None:
         "seeds": seeds,
         "temperature": args.temperature,
         "top_p": args.top_p,
-        "system_prompt": args.system_prompt,
+        "system_prompt": compose_system_prompt(args.system_prompt, thinking_policy),
         "elapsed_seconds": time.perf_counter() - t_all,
+        "usage_totals": usage_totals,
         "aggregate": aggregate,
         "per_seed": per_seed_results,
     }
@@ -633,7 +1052,10 @@ def main(argv: list[str] | None = None) -> None:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
 
     print("\n=== Two-Tier Vision & Retention Evaluation Summary ===")
-    print(f"Model: {args.model_id}" + (f" + adapter {args.adapter_dir}" if args.adapter_dir else ""))
+    print(
+        f"Model: {args.run_label or args.model_id} | Backend: {args.backend}"
+        f" | Thinking: {'ON' if thinking_policy.enabled else 'OFF'}"
+    )
     print(f"Seeds: {seeds} | Temp: {args.temperature} | Elapsed: {payload['elapsed_seconds']:.1f}s")
     print("\n-- Composites --")
     for comp_name, stats in aggregate["composites"].items():
