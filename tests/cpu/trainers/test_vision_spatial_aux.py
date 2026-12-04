@@ -497,19 +497,23 @@ def test_stratified_eval_split_and_retention_canary_callback(tmp_path: Path):
     torch.save({"pixel_values": [pv], "image_sizes": [sz], "base_post_proj": [base_feat]}, anchor_path)
 
     cb = RetentionCanaryCallback(anchor_path)
-    state = SimpleNamespace(global_step=10)
+    state = SimpleNamespace(global_step=10, log_history=[{"step": 10, "eval_loss": 1.0}])
     logs: dict[str, float] = {"eval_loss": 1.0}
     cb.on_log(None, state, None, logs=logs, model=model)
     assert logs["eval_canary_doc_proj_cos"] == pytest.approx(1.0, abs=1e-5)
     assert logs["eval_canary_doc_proj_rel_l2"] == pytest.approx(0.0, abs=1e-5)
+    assert state.log_history[-1]["eval_canary_doc_proj_cos"] == pytest.approx(1.0, abs=1e-5)
+    assert state.log_history[-1]["eval_canary_doc_proj_rel_l2"] == pytest.approx(0.0, abs=1e-5)
 
     # Perturb projector weights and confirm canary detects representation drift at next step.
     with torch.no_grad():
         model.model.multi_modal_projector.linear_2.weight.add_(0.5)
     logs2: dict[str, float] = {"eval_loss": 1.0}
-    cb.on_log(None, SimpleNamespace(global_step=20), None, logs=logs2, model=model)
+    state2 = SimpleNamespace(global_step=20, log_history=[{"step": 20, "eval_loss": 1.0}])
+    cb.on_log(None, state2, None, logs=logs2, model=model)
     assert logs2["eval_canary_doc_proj_cos"] < 0.99
     assert logs2["eval_canary_doc_proj_rel_l2"] > 0.1
+    assert state2.log_history[-1]["eval_canary_doc_proj_cos"] == logs2["eval_canary_doc_proj_cos"]
 
 
 def test_apply_component_lr_scales_preserves_param_names():

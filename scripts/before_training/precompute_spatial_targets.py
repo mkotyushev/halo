@@ -745,12 +745,18 @@ def main(argv: list[str] | None = None) -> None:
         if not torch.isfinite(tensor).all():
             raise RuntimeError(f"Non-finite values detected in precomputed tensor {name!r}!")
 
+    targets_path = output_dir / "targets.safetensors"
+    warmstart_path = output_dir / "ridge_warmstart.safetensors"
+    canary_path = output_dir / "doc_canary_anchors.pt"
     save_safetensors(
         {"klal_maps": klal_maps.contiguous(), "radio_features": radio_features.contiguous()},
-        str(output_dir / "targets.safetensors"),
+        str(targets_path),
     )
-    save_safetensors(ridge_tensors, str(output_dir / "ridge_warmstart.safetensors"))
-    torch.save(canary_payload, output_dir / "doc_canary_anchors.pt")
+    save_safetensors(ridge_tensors, str(warmstart_path))
+    torch.save(canary_payload, canary_path)
+    # safetensors writes temp files at 0600; make artifacts world-readable so host sync tools can read container output.
+    for artifact_path in (targets_path, warmstart_path, canary_path):
+        artifact_path.chmod(0o644)
 
     manifest = {
         "model_id": args.model_id,

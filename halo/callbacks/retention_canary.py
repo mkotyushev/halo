@@ -62,6 +62,9 @@ class RetentionCanaryCallback(TrainerCallback):
             self._last_metrics = self._evaluate_doc_anchors(model, state.global_step)
         if getattr(self, "_last_metrics", None):
             logs.update(self._last_metrics)
+            history = getattr(state, "log_history", None)
+            if history and isinstance(history[-1], dict) and history[-1].get("step") == state.global_step:
+                history[-1].update(self._last_metrics)
         self._check_kl_threshold(logs, state.global_step)
 
     def on_evaluate(self, args, state, control, metrics=None, model=None, **kwargs):
