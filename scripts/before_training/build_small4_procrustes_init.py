@@ -179,7 +179,7 @@ def _verify_exported_checkpoint(
     all_keys: list[str] = []
     for shard in shards:
         with safe_open(str(shard), framework="pt", device="cpu") as fh:
-            for key in fh.keys():
+            for key in list(fh.keys()):
                 all_keys.append(key)
                 tensor = fh.get_tensor(key)
                 if not torch.isfinite(tensor).all():
