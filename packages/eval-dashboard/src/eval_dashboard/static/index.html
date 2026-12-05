@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Halo Eval Dashboard — 2-Tier Vision &amp; Retention</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='8' fill='none' stroke='%231b4332' stroke-width='4'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -215,66 +216,69 @@
       </div>
 
       <div id="exp-workspace" class="exp-workspace" hidden>
-        <section class="panel exp-toolbar-panel">
-          <div class="exp-toolbar-row">
-            <div class="exp-segmented" role="group" aria-label="Experiment graph view">
-              <button class="exp-view-btn is-active" data-view="research" type="button">Research Graph</button>
-              <button class="exp-view-btn" data-view="genealogy" type="button">Model Genealogy</button>
-              <button class="exp-view-btn" data-view="state" type="button">Project State</button>
-            </div>
-
-            <div class="exp-search-wrap">
-              <input id="exp-search-input" class="search-input exp-search-input" type="search" placeholder="Search E###, D##, alias (B2+B5), insight… [/]" autocomplete="off" />
-              <div id="exp-search-results" class="exp-search-results" hidden></div>
-            </div>
-
-            <div class="exp-filters">
-              <label class="inline-select">
-                <span>Model</span>
-                <select id="exp-filter-model"></select>
-              </label>
-              <label class="inline-select">
-                <span>Eval</span>
-                <select id="exp-filter-eval"></select>
-              </label>
-              <label class="inline-check">
-                <input id="exp-toggle-planned" type="checkbox" checked />
-                <span>Planned</span>
-              </label>
-              <label class="inline-check">
-                <input id="exp-toggle-probes" type="checkbox" checked />
-                <span>Probes</span>
-              </label>
-              <button id="exp-btn-collapse-all" class="btn btn-ghost btn-xs" type="button" title="Collapse all directions">Collapse</button>
-              <button id="exp-btn-expand-all" class="btn btn-ghost btn-xs" type="button" title="Expand all directions">Expand</button>
-              <button id="exp-btn-fit" class="btn btn-secondary btn-xs" type="button" title="Fit graph in view">Fit</button>
-              <button id="exp-btn-clear-focus" class="btn btn-ghost btn-xs" type="button" hidden>Clear Cone</button>
-            </div>
-          </div>
-
-          <div id="exp-frontier-strip" class="exp-frontier-strip"></div>
-          <div id="exp-validation-banner" class="exp-validation-banner" hidden></div>
-        </section>
+        <div id="exp-validation-banner" class="exp-validation-banner" hidden></div>
 
         <div id="exp-split" class="exp-split">
-          <section id="exp-graph-wrap" class="panel exp-graph-panel">
-            <div class="exp-canvas-tools">
-              <button id="exp-zoom-in" class="btn btn-secondary btn-xs mono" type="button" title="Zoom in">+</button>
-              <button id="exp-zoom-out" class="btn btn-secondary btn-xs mono" type="button" title="Zoom out">−</button>
-              <button id="exp-zoom-reset" class="btn btn-secondary btn-xs mono" type="button" title="Fit to viewport">1:1</button>
-              <span id="exp-canvas-meta" class="mono exp-canvas-meta"></span>
-            </div>
-            <div id="exp-canvas-viewport" class="exp-canvas-viewport">
-              <div id="exp-canvas-stage" class="exp-canvas-stage">
-                <svg id="exp-edges-svg" class="exp-edges-svg"></svg>
-                <div id="exp-nodes-layer" class="exp-nodes-layer"></div>
+          <section id="exp-main-panel" class="panel exp-main-panel">
+            <div class="exp-compact-bar">
+              <div class="exp-segmented" role="group" aria-label="Experiment graph view">
+                <button class="exp-view-btn is-active" data-view="research" type="button">Research Graph</button>
+                <button class="exp-view-btn" data-view="genealogy" type="button">Model Genealogy</button>
+                <button class="exp-view-btn" data-view="state" type="button">Project State</button>
+              </div>
+
+              <div class="exp-search-wrap">
+                <input id="exp-search-input" class="search-input exp-search-input" type="search" placeholder="Search E###, D##, alias… [/]" autocomplete="off" />
+                <div id="exp-search-results" class="exp-search-results" hidden></div>
+              </div>
+
+              <div class="exp-filters">
+                <label class="inline-select exp-inline-compact" title="Filter graph by base model scope">
+                  <span>Model</span>
+                  <select id="exp-filter-model"></select>
+                </label>
+                <label class="inline-select exp-inline-compact" title="Filter / prioritize eval protocol version">
+                  <span>Eval</span>
+                  <select id="exp-filter-eval"></select>
+                </label>
+                <label class="inline-check" title="Show planned and conditional future experiments">
+                  <input id="exp-toggle-planned" type="checkbox" checked />
+                  <span>Planned</span>
+                </label>
+                <label class="inline-check" title="Show diagnostic probes, benchmarks, and data nodes">
+                  <input id="exp-toggle-probes" type="checkbox" checked />
+                  <span>Probes</span>
+                </label>
+                <button id="exp-btn-collapse-all" class="btn btn-ghost btn-xs" type="button" title="Collapse all directions">Fold</button>
+                <button id="exp-btn-expand-all" class="btn btn-ghost btn-xs" type="button" title="Expand all directions">Unfold</button>
+                <button id="exp-btn-fit" class="btn btn-secondary btn-xs" type="button" title="Fit graph to screen">Fit</button>
+                <button id="exp-btn-clear-focus" class="btn btn-ghost btn-xs" type="button" hidden>Clear Cone</button>
+                <button id="exp-btn-focus-mode" class="btn btn-secondary btn-xs" type="button" title="Toggle focus mode — hides top masthead and frontier bar [F]">⛶ Focus</button>
               </div>
             </div>
-            <div id="exp-legend" class="exp-legend"></div>
-          </section>
 
-          <section id="exp-state-wrap" class="panel exp-state-panel" hidden>
-            <div id="exp-state-body" class="md-body"></div>
+            <div id="exp-frontier-strip" class="exp-frontier-strip"></div>
+
+            <div id="exp-graph-wrap" class="exp-graph-wrap">
+              <div id="exp-canvas-viewport" class="exp-canvas-viewport">
+                <div class="exp-floating-tools">
+                  <button id="exp-zoom-in" class="btn btn-secondary btn-xs mono" type="button" title="Zoom in">+</button>
+                  <button id="exp-zoom-out" class="btn btn-secondary btn-xs mono" type="button" title="Zoom out">−</button>
+                  <button id="exp-zoom-reset" class="btn btn-secondary btn-xs mono" type="button" title="Fit to viewport">Fit</button>
+                  <span id="exp-canvas-meta" class="mono exp-canvas-meta"></span>
+                </div>
+                <div id="exp-canvas-stage" class="exp-canvas-stage">
+                  <svg id="exp-edges-svg" class="exp-edges-svg"></svg>
+                  <div id="exp-nodes-layer" class="exp-nodes-layer"></div>
+                  <svg id="exp-edge-labels-svg" class="exp-edge-labels-svg"></svg>
+                </div>
+              </div>
+              <div id="exp-legend" class="exp-legend"></div>
+            </div>
+
+            <div id="exp-state-wrap" class="exp-state-wrap" hidden>
+              <div id="exp-state-body" class="md-body"></div>
+            </div>
           </section>
 
           <aside id="exp-inspector" class="panel exp-inspector">

@@ -372,3 +372,4 @@ def test_api_routes_doc_security_and_expctl_cli(tmp_path: Path, capsys: pytest.C
     state_md = (exp_dir / "STATE.md").read_text(encoding="utf-8")
     assert "# Project State — Test Project" in state_md
     assert "`E003`" in state_md
+    assert state_md.index("## Next Queue") < state_md.index("## Frontier & Niche Champions")

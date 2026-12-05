@@ -120,6 +120,10 @@
     $("page-detail").hidden = page !== "detail";
     const pageExp = $("page-experiments");
     if (pageExp) pageExp.hidden = page !== "experiments";
+    document.body.classList.toggle("is-experiments-page", page === "experiments");
+    if (page !== "experiments") {
+      document.body.classList.remove("is-exp-focus");
+    }
     syncUrlHash();
     if (page === "detail") {
       loadDatasetDetail();

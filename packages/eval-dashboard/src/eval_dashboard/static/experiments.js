@@ -8,11 +8,13 @@
   const expState = {
     data: null,
     loaded: false,
+    filtersInitialized: false,
     view: "research", // "research" | "genealogy" | "state"
-    modelFilter: "all",
+    modelFilter: "active",
     evalFilter: "all",
     showPlanned: true,
     showProbes: true,
+    focusMode: false,
     collapsedDirs: new Set(),
     selection: null, // { type: "node" | "direction" | "edge", id: string, edgeObj?: object }
     coneIds: null, // Set<string> | null
@@ -41,21 +43,22 @@
     return Math.abs(val) < 10 ? val.toFixed(4) : val.toFixed(2);
   }
 
-  function fmtDeltaBadge(delta, fmt) {
+  function fmtDeltaBadge(delta, fmt, higherIsBetter = true) {
     if (!delta) return "";
     if (delta.version_mismatch) {
       return `<span class="exp-delta mismatch" title="Eval version mismatch: ${esc(delta.cur_version)} vs ${esc(delta.ref_version)}">${esc(delta.cur_version)}≠${esc(delta.ref_version)}</span>`;
     }
     if (delta.diff === null || delta.diff === undefined) return "";
     const d = Number(delta.diff);
+    const isGood = higherIsBetter ? d > 0 : d < 0;
     if (fmt === "pct") {
       const pp = d * 100;
       if (Math.abs(pp) < 0.05) return `<span class="exp-delta flat">0.0</span>`;
-      const cls = pp > 0 ? "pos" : "neg";
+      const cls = isGood ? "pos" : "neg";
       return `<span class="exp-delta ${cls}">${pp > 0 ? "+" : ""}${pp.toFixed(1)}</span>`;
     }
     if (Math.abs(d) < 1e-4) return `<span class="exp-delta flat">0</span>`;
-    const cls = d > 0 ? "pos" : "neg";
+    const cls = isGood ? "pos" : "neg";
     return `<span class="exp-delta ${cls}">${d > 0 ? "+" : ""}${d.toFixed(3)}</span>`;
   }
 
@@ -150,7 +153,6 @@
         continue;
       }
 
-      // GitHub-flavored Markdown table.
       if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*[:\-]+\s*\|/.test(lines[i + 1])) {
         const splitRow = (r) =>
           r
@@ -293,6 +295,16 @@
     return map;
   }
 
+  function getReadyRunIds() {
+    const set = new Set();
+    for (const item of expState.data?.ready_queue || []) {
+      if (item.kind === "planned_ready" || item.kind === "conditional_ready") {
+        set.add(item.node_id);
+      }
+    }
+    return set;
+  }
+
   async function loadExperiments(force = false) {
     if (expState.loaded && !force) return;
     const resp = await fetch("/api/experiments", { cache: "no-store" });
@@ -307,6 +319,12 @@
     $("exp-empty-state").hidden = true;
     $("exp-workspace").hidden = false;
 
+    if (!expState.filtersInitialized) {
+      expState.modelFilter = expState.data.project.active_base ? "active" : "all";
+      expState.evalFilter = expState.data.project.active_eval_version || "all";
+      expState.filtersInitialized = true;
+    }
+
     populateFilterDropdowns();
     renderFrontierStrip();
     renderValidationBanner();
@@ -319,8 +337,8 @@
     const modelSel = $("exp-filter-model");
     const activeBase = data.project.active_base;
     const baseOpts = [
+      activeBase ? `<option value="active">Active Target (${esc(activeBase)})</option>` : "",
       `<option value="all">All Models</option>`,
-      activeBase ? `<option value="active">Agnostic + Active (${esc(activeBase)})</option>` : "",
       ...(data.base_models || []).map(
         (b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${esc(b.title)}${b.role ? ` (${esc(b.role)})` : ""}</option>`
       ),
@@ -332,15 +350,16 @@
     const activeEv = data.project.active_eval_version;
     const evList = data.project.eval_versions || [];
     const seenEv = new Set();
-    const evOpts = [`<option value="all">All Eval Versions</option>`];
+    const evOpts = [];
     for (const ev of evList) {
       seenEv.add(ev.id);
       const tag = ev.id === activeEv ? " (active)" : "";
-      evOpts.push(`<option value="${esc(ev.id)}">${esc(ev.id)} · ${esc(ev.label)}${tag}</option>`);
+      evOpts.push(`<option value="${esc(ev.id)}">${esc(ev.id)}${tag}</option>`);
     }
     if (activeEv && !seenEv.has(activeEv)) {
       evOpts.push(`<option value="${esc(activeEv)}">${esc(activeEv)} (active)</option>`);
     }
+    evOpts.push(`<option value="all">All Evals</option>`);
     evalSel.innerHTML = evOpts.join("");
     evalSel.value = expState.evalFilter;
   }
@@ -367,16 +386,6 @@
         (targetFam && node.scope === `family:${targetFam}`);
       if (!matches) return false;
     }
-    if (expState.evalFilter !== "all") {
-      const metrics = Object.values(node.metrics || {});
-      if (metrics.length && !metrics.some((m) => m.eval_version === expState.evalFilter)) {
-        // Keep base / planned / structural parents even if evaluated under an older version;
-        // mark them visually instead of breaking the DAG.
-        if (node.kind === "train" || node.kind === "merge") {
-          return true;
-        }
-      }
-    }
     return true;
   }
 
@@ -389,39 +398,46 @@
     const active = frontiers.active_base;
     const niches = frontiers.niches || [];
     const readyCount = (data.ready_queue || []).length;
+    const activeEv = data.project.active_eval_version;
 
     const parts = [];
     if (active) {
       const deltaHtml =
         active.delta_vs_base !== null && active.delta_vs_base !== undefined
-          ? fmtDeltaBadge({ diff: active.delta_vs_base, version_mismatch: false }, "pct")
+          ? fmtDeltaBadge({ diff: active.delta_vs_base, version_mismatch: false }, "pct", true)
           : "";
+      const tip = `Auto-computed Active-Base Frontier Champion on ${active.metric} (${activeEv}). Click to focus its causal cone.`;
       parts.push(`
-        <button class="exp-frontier-chip is-primary" data-frontier-id="${esc(active.best_node_id)}" type="button" title="Click to highlight causal cone">
+        <button class="exp-frontier-chip is-primary" data-frontier-id="${esc(active.best_node_id)}" type="button" title="${esc(tip)}">
           <span class="exp-star">★</span>
           <span class="mono"><strong>${esc(active.best_node_id)}</strong></span>
-          <span>${esc(active.best_title)}</span>
+          <span class="exp-chip-title">${esc(active.best_title)}</span>
           <span class="mono">${fmtMetricValue(active.score, "pct")}</span>
           ${deltaHtml}
         </button>`);
     }
 
     for (const niche of niches) {
+      // Avoid duplicating the primary metric chip when ★ Active Base already displays it.
+      if (active && niche.node_id === active.best_node_id && niche.metric === active.metric) {
+        continue;
+      }
+      const tip = `Auto-computed Niche Champion for ${niche.label} (${niche.epistemic}, eval ${niche.eval_version}). Click to focus its causal cone.`;
       parts.push(`
-        <button class="exp-frontier-chip" data-frontier-id="${esc(niche.node_id)}" type="button" title="Niche champion for ${esc(niche.label)} (${esc(niche.epistemic)})">
+        <button class="exp-frontier-chip" data-frontier-id="${esc(niche.node_id)}" type="button" title="${esc(tip)}">
           <span class="exp-niche-pip">◆</span>
           <span class="exp-chip-axis">${esc(niche.label)}:</span>
           <span class="mono"><strong>${esc(niche.node_id)}</strong></span>
           <span class="mono">${fmtMetricValue(niche.value, niche.fmt)}</span>
-          ${fmtDeltaBadge(niche.delta_vs_active_base, niche.fmt)}
+          ${fmtDeltaBadge(niche.delta_vs_active_base, niche.fmt, true)}
         </button>`);
     }
 
     if (readyCount > 0) {
       parts.push(`
-        <button class="exp-frontier-chip is-ready" id="exp-chip-ready" type="button" title="View unblocked planned/conditional runs in Project State">
-          <span>●</span>
-          <span>${readyCount} queued / ready</span>
+        <button class="exp-frontier-chip is-ready" id="exp-chip-ready" type="button" title="Jump directly to Next Queue in Project State">
+          <span>▶</span>
+          <span>${readyCount} ready</span>
         </button>`);
     }
 
@@ -431,7 +447,7 @@
     });
     const readyBtn = $("exp-chip-ready");
     if (readyBtn) {
-      readyBtn.addEventListener("click", () => setView("state"));
+      readyBtn.addEventListener("click", () => openStateAtSection("next-queue-unblocked-planned-conditional-re-eval"));
     }
   }
 
@@ -497,13 +513,20 @@
     return expState.elk;
   }
 
+  function cardHeightForNode(node, isGhost) {
+    if (isGhost) return 78;
+    const chipCount = (node.card_metrics || []).length;
+    const hasGate = (node.parents || []).some((e) => e.rel === "triggers_if" && e.condition);
+    if (chipCount >= 2 || hasGate) return 124;
+    return 106;
+  }
+
   function buildResearchElkGraph() {
     const data = expState.data;
     const nodeMap = getNodeMap();
     const visibleNodes = data.nodes.filter(nodePassesFilter);
     const visibleIds = new Set(visibleNodes.map((n) => n.id));
 
-    // Include cross-model transfer sources as compact ghost stubs so provenance never breaks under model filter.
     const ghostIds = new Set();
     for (const e of data.research_edges) {
       if (visibleIds.has(e.target) && !visibleIds.has(e.source) && e.rel === "transfers_method") {
@@ -521,16 +544,14 @@
 
     const children = [];
     const collapsedSet = expState.collapsedDirs;
-    const dirLookup = new Map();
 
     for (const d of data.directions) {
       const members = nodesByDir.get(d.id) || [];
       if (!members.length) continue;
-      dirLookup.set(d.id, d);
       if (collapsedSet.has(d.id)) {
         children.push({
           id: d.id,
-          width: 276,
+          width: 280,
           height: 86,
           _kind: "direction-collapsed",
           _dir: d,
@@ -541,23 +562,25 @@
           _kind: "direction-expanded",
           _dir: d,
           layoutOptions: {
-            "elk.padding": "[top=46,left=14,bottom=14,right=14]",
+            "elk.padding": "[top=46,left=16,bottom=16,right=16]",
             "elk.spacing.nodeNode": "22",
-            "elk.layered.spacing.nodeNodeBetweenLayers": "54",
+            "elk.layered.spacing.nodeNodeBetweenLayers": "78",
           },
-          children: members.map((n) => ({
-            id: n.id,
-            width: ghostIds.has(n.id) ? 196 : 228,
-            height: ghostIds.has(n.id) ? 74 : 112,
-            _kind: "node",
-            _node: n,
-            _ghost: ghostIds.has(n.id),
-          })),
+          children: members.map((n) => {
+            const isGhost = ghostIds.has(n.id);
+            return {
+              id: n.id,
+              width: isGhost ? 210 : 256,
+              height: cardHeightForNode(n, isGhost),
+              _kind: "node",
+              _node: n,
+              _ghost: isGhost,
+            };
+          }),
         });
       }
     }
 
-    // Rewrite edges to collapsed direction ancestors and deduplicate meta-edges.
     const mapEndpoint = (nodeId) => {
       const node = nodeMap.get(nodeId);
       if (!node) return null;
@@ -608,8 +631,8 @@
           "elk.spacing.nodeNode": "28",
           "elk.spacing.edgeEdge": "12",
           "elk.spacing.edgeNode": "18",
-          "elk.layered.spacing.nodeNodeBetweenLayers": "64",
-          "elk.padding": "[top=20,left=20,bottom=20,right=20]",
+          "elk.layered.spacing.nodeNodeBetweenLayers": "76",
+          "elk.padding": "[top=26,left=20,bottom=20,right=20]",
         },
         children,
         edges: edges.map((e) => ({ id: e.id, sources: e.sources, targets: e.targets })),
@@ -664,13 +687,13 @@
           "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
           "elk.spacing.nodeNode": "30",
           "elk.spacing.edgeEdge": "14",
-          "elk.layered.spacing.nodeNodeBetweenLayers": "88",
+          "elk.layered.spacing.nodeNodeBetweenLayers": "92",
           "elk.padding": "[top=24,left=24,bottom=24,right=24]",
         },
         children: weightNodes.map((n) => ({
           id: n.id,
-          width: 236,
-          height: 112,
+          width: 256,
+          height: cardHeightForNode(n, false),
           _kind: "node",
           _node: n,
           _ghost: false,
@@ -720,21 +743,30 @@
       ...(section.bendPoints || []),
       section.endPoint,
     ].map((p) => ({ x: p.x + offset.x, y: p.y + offset.y }));
-    const midIdx = Math.floor(pts.length / 2);
-    const a = pts[Math.max(0, midIdx - 1)];
-    const b = pts[midIdx] || a;
-    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    // Pick the longest segment's midpoint so labels land cleanly in open channel space.
+    let bestLen = -1;
+    let bestMid = pts[0];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (len > bestLen) {
+        bestLen = len;
+        bestMid = { x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2 };
+      }
+    }
+    return bestMid;
   }
 
-  function renderNodeCardHtml(node, isGhost, isGenealogy) {
+  function renderNodeCardHtml(node, isGhost, isGenealogy, readyRunIds) {
     const isSelected = expState.selection?.type === "node" && expState.selection.id === node.id;
     const isDimmed = expState.coneIds && !expState.coneIds.has(node.id);
     const isPlanned = node.status === "planned" || node.status === "conditional";
+    const isReadyRun = readyRunIds.has(node.id);
     const classes = [
       "exp-node",
       `ep-${node.epistemic}`,
       `kind-${node.kind}`,
       isPlanned ? "is-planned" : "",
+      isReadyRun ? "is-ready-run" : "",
       isGhost ? "is-ghost" : "",
       node.is_frontier ? "is-frontier" : "",
       isSelected ? "is-selected" : "",
@@ -743,37 +775,54 @@
       .filter(Boolean)
       .join(" ");
 
-    const statusGlyph = isPlanned ? "○" : "●";
+    const statusGlyph = isReadyRun ? "▶" : isPlanned ? "○" : "●";
     const aliasChip = node.aliases?.length
       ? `<span class="exp-alias mono">${esc(node.aliases[0])}</span>`
       : "";
+    const primaryMetric = expState.data?.project?.primary_metric || "primary";
+    const activeEv = expState.data?.project?.active_eval_version || "";
     const star = node.is_frontier
-      ? `<span class="exp-star" title="Frontier champion">★</span>`
+      ? `<span class="exp-star" title="Auto-starred: highest-scoring model on ${esc(primaryMetric)} (${esc(activeEv)}) for its base model">★</span>`
       : node.niche_badges?.length
-        ? `<span class="exp-niche-pip" title="Niche champion: ${esc(node.niche_badges.join(", "))}">◆</span>`
+        ? `<span class="exp-niche-pip" title="Auto-computed Niche Champion: ${esc(node.niche_badges.join(", "))}">◆</span>`
         : "";
 
+    const preferredChips = [...(node.card_metrics || [])];
+    if (expState.evalFilter !== "all") {
+      preferredChips.sort((a, b) => {
+        const am = a.eval_version === expState.evalFilter ? 0 : 1;
+        const bm = b.eval_version === expState.evalFilter ? 0 : 1;
+        return am - bm;
+      });
+    }
+
+    const gateCond = (node.parents || []).find((e) => e.rel === "triggers_if" && e.condition)?.condition || "";
     const metricsHtml = isGhost
       ? `<div class="exp-node-ghost-note">transferred recipe (${esc(node.direction)})</div>`
-      : (node.card_metrics || [])
-          .slice(0, 3)
-          .map((m) => {
-            const delta = m.delta_vs_base || m.delta_vs_control;
-            const stale =
-              expState.evalFilter !== "all" && m.eval_version !== expState.evalFilter
-                ? `<span class="exp-ev-tag">${esc(m.eval_version)}</span>`
-                : "";
-            return `
-              <span class="exp-metric-chip mono">
-                <span class="exp-m-lbl">${esc(m.label)}</span>
-                <strong>${esc(fmtMetricValue(m.value, m.fmt))}</strong>
-                ${fmtDeltaBadge(delta, m.fmt)}${stale}
-              </span>`;
-          })
-          .join("");
+      : preferredChips.length
+        ? preferredChips
+            .slice(0, 3)
+            .map((m) => {
+              const delta = m.delta_vs_control || m.delta_vs_base;
+              const stale =
+                expState.evalFilter !== "all" && m.eval_version !== expState.evalFilter
+                  ? `<span class="exp-ev-tag" title="Measured under eval ${esc(m.eval_version)}">${esc(m.eval_version)}</span>`
+                  : "";
+              return `
+                <span class="exp-metric-chip mono">
+                  <span class="exp-m-lbl">${esc(m.label)}</span>
+                  <strong>${esc(fmtMetricValue(m.value, m.fmt))}</strong>
+                  ${fmtDeltaBadge(delta, m.fmt, m.higher_is_better !== false)}${stale}
+                </span>`;
+            })
+            .join("")
+        : gateCond
+          ? `<div class="exp-node-gate" title="if ${esc(gateCond)}">Gate: ${esc(gateCond)}</div>`
+          : `<span class="subtle-note">${esc(isReadyRun ? "ready to run" : node.status)}</span>`;
 
-    const verdictTag =
-      node.epistemic === "conditional_kill"
+    const verdictTag = isReadyRun
+      ? `<span class="exp-ep-pill ep-ready" title="All upstream dependencies are completed — ready to execute">READY</span>`
+      : node.epistemic === "conditional_kill"
         ? `<span class="exp-ep-pill ep-conditional_kill">REVIVABLE</span>`
         : node.epistemic === "confounded"
           ? `<span class="exp-ep-pill ep-confounded">CONFOUNDED</span>`
@@ -787,7 +836,7 @@
       <div class="${classes}" data-node-id="${esc(node.id)}">
         <div class="exp-node-head">
           <span class="exp-node-id-group mono">
-            <span class="exp-status-dot ep-${esc(node.epistemic)}">${statusGlyph}</span>
+            <span class="exp-status-dot ${isReadyRun ? "ep-ready" : `ep-${esc(node.epistemic)}`}">${statusGlyph}</span>
             <strong>${esc(node.id)}</strong>
             ${star}
             ${aliasChip}
@@ -795,7 +844,7 @@
           ${verdictTag}
         </div>
         <div class="exp-node-title" title="${esc(node.title)}">${esc(node.title)}</div>
-        <div class="exp-node-metrics">${metricsHtml || `<span class="subtle-note">${esc(node.status)}</span>`}</div>
+        <div class="exp-node-metrics">${metricsHtml}</div>
       </div>`;
   }
 
@@ -809,7 +858,7 @@
           : "";
     const rescueTag =
       dir.rescue_count > 0
-        ? `<span class="exp-rescue-pill" title="Human rescue overrides on this direction">⚠ ${dir.rescue_count} rescue</span>`
+        ? `<span class="exp-rescue-pill" title="Human rescue override count on this direction (anti-sunk-cost tracker)">⚠ ${dir.rescue_count}</span>`
         : "";
     const frontierStr = dir.frontier_node_id
       ? `Frontier: ${dir.frontier_node_id} (${(dir.frontier_score * 100).toFixed(1)}%)`
@@ -857,6 +906,7 @@
   async function renderGraphCanvas() {
     const seq = ++expState.layoutSeq;
     const isGenealogy = expState.view === "genealogy";
+    const readyRunIds = getReadyRunIds();
     const built = isGenealogy ? buildGenealogyElkGraph() : buildResearchElkGraph();
     let laidOut;
     try {
@@ -875,6 +925,7 @@
     const containerOffsets = new Map([["root", { x: 0, y: 0 }]]);
     const dirElements = [];
     const nodeElements = [];
+    const visibleReadyXs = [];
 
     for (const child of laidOut.children || []) {
       const absX = child.x || 0;
@@ -900,26 +951,29 @@
           const gx = absX + (grand.x || 0);
           const gy = absY + (grand.y || 0);
           expState.nodePositions.set(grand.id, { x: gx, y: gy, width: grand.width, height: grand.height });
+          if (readyRunIds.has(grand.id)) visibleReadyXs.push(gx);
           nodeElements.push(
             `<div class="exp-abs" style="left:${gx}px;top:${gy}px;width:${grand.width}px;height:${grand.height}px;z-index:3;">${renderNodeCardHtml(
               grand._node,
               grand._ghost,
-              false
+              false,
+              readyRunIds
             )}</div>`
           );
         }
       } else if (child._kind === "node") {
+        if (readyRunIds.has(child.id)) visibleReadyXs.push(absX);
         nodeElements.push(
           `<div class="exp-abs" style="left:${absX}px;top:${absY}px;width:${child.width}px;height:${child.height}px;z-index:3;">${renderNodeCardHtml(
             child._node,
             child._ghost,
-            isGenealogy
+            isGenealogy,
+            readyRunIds
           )}</div>`
         );
       }
     }
 
-    // Collect laid-out edges from root and any compound container.
     const laidEdges = [];
     const collectEdges = (graphObj, parentId) => {
       for (const e of graphObj.edges || []) {
@@ -932,9 +986,12 @@
     collectEdges(laidOut, "root");
 
     const svg = $("exp-edges-svg");
-    svg.setAttribute("width", String(width));
-    svg.setAttribute("height", String(height));
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    const labelSvg = $("exp-edge-labels-svg");
+    for (const s of [svg, labelSvg]) {
+      s.setAttribute("width", String(width));
+      s.setAttribute("height", String(height));
+      s.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    }
 
     const defs = `
       <defs>
@@ -953,6 +1010,26 @@
       </defs>`;
 
     const edgeSvgParts = [defs];
+    const labelSvgParts = [];
+
+    // Subtle vertical "Ready to Run" frontier guide line when ready nodes form a clean vertical band.
+    if (!isGenealogy && visibleReadyXs.length > 0) {
+      const minX = Math.min(...visibleReadyXs);
+      const maxX = Math.max(...visibleReadyXs);
+      if (maxX - minX <= 140) {
+        const lineX = Math.max(8, minX - 14);
+        edgeSvgParts.push(
+          `<line class="exp-ready-guide-line" x1="${lineX.toFixed(1)}" y1="6" x2="${lineX.toFixed(1)}" y2="${(height - 8).toFixed(1)}" />`
+        );
+        labelSvgParts.push(
+          `<g class="exp-ready-guide-flag">` +
+            `<rect x="${(lineX - 46).toFixed(1)}" y="2" width="92" height="17" rx="3" />` +
+            `<text class="mono" x="${lineX.toFixed(1)}" y="13.5" text-anchor="middle">▼ READY FRONTIER</text>` +
+            `</g>`
+        );
+      }
+    }
+
     for (const { elkEdge, containerId } of laidEdges) {
       const meta = built.edgeMetaById.get(elkEdge.id);
       if (!meta || !elkEdge.sections?.length) continue;
@@ -987,12 +1064,14 @@
         edgeSvgParts.push(
           `<g class="exp-edge-group ${isDimmed ? "is-dimmed" : ""}" data-edge-id="${esc(meta.id)}">` +
             `<path class="exp-edge-hit" d="${d}" />` +
-            `<path class="${cls}" d="${d}" marker-end="${marker}" />`
+            `<path class="${cls}" d="${d}" marker-end="${marker}" />` +
+            `</g>`
         );
+
         const badgeText = meta.isMeta
           ? `×${meta.count}`
           : meta.rel === "triggers_if" && meta.condition
-            ? `if ${meta.condition.slice(0, 26)}`
+            ? `if ${meta.condition.length > 16 ? `${meta.condition.slice(0, 15)}…` : meta.condition}`
             : isGenealogy
               ? meta.rel
               : meta.rel === "transfers_method"
@@ -1000,25 +1079,27 @@
                 : "";
         if (badgeText) {
           const mid = sectionMidpoint(sec, offset);
-          const w = Math.max(30, badgeText.length * 6.2 + 12);
-          edgeSvgParts.push(
-            `<rect class="exp-edge-pill-bg" x="${(mid.x - w / 2).toFixed(1)}" y="${(mid.y - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="3"/>` +
-              `<text class="exp-edge-pill-txt mono" x="${mid.x.toFixed(1)}" y="${(mid.y + 3.5).toFixed(1)}" text-anchor="middle">${esc(badgeText)}</text>`
+          const w = Math.max(32, badgeText.length * 6.0 + 12);
+          const tip = meta.condition ? `if ${meta.condition}` : meta.note || meta.rel;
+          labelSvgParts.push(
+            `<g class="exp-edge-label-hit ${isDimmed ? "is-dimmed" : ""} ${meta.rel === "triggers_if" ? "is-gate" : ""}" data-edge-id="${esc(meta.id)}">` +
+              `<title>${esc(tip)}</title>` +
+              `<rect class="exp-edge-pill-bg" x="${(mid.x - w / 2).toFixed(1)}" y="${(mid.y - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="3"/>` +
+              `<text class="exp-edge-pill-txt mono" x="${mid.x.toFixed(1)}" y="${(mid.y + 3.5).toFixed(1)}" text-anchor="middle">${esc(badgeText)}</text>` +
+              `</g>`
           );
         }
-        edgeSvgParts.push("</g>");
       }
     }
     svg.innerHTML = edgeSvgParts.join("");
+    labelSvg.innerHTML = labelSvgParts.join("");
 
     const layer = $("exp-nodes-layer");
     layer.style.width = `${width}px`;
     layer.style.height = `${height}px`;
     layer.innerHTML = dirElements.join("") + nodeElements.join("");
 
-    $("exp-canvas-meta").textContent = `${built.visibleNodeCount} nodes · ${built.edgesList.length} edges · ${
-      isGenealogy ? "Model Genealogy" : "Research DAG"
-    }`;
+    $("exp-canvas-meta").textContent = `${built.visibleNodeCount} nodes · ${built.edgesList.length} edges`;
 
     wireCanvasInteractions(built.edgeMetaById, built.edgesList);
     renderLegend(isGenealogy);
@@ -1030,8 +1111,7 @@
     layer.querySelectorAll("[data-node-id]").forEach((el) => {
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        const id = el.dataset.nodeId;
-        selectEntity({ type: "node", id }, edgesList);
+        selectEntity({ type: "node", id: el.dataset.nodeId }, edgesList);
       });
     });
 
@@ -1039,11 +1119,8 @@
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         const dirId = btn.dataset.toggleDir;
-        if (expState.collapsedDirs.has(dirId)) {
-          expState.collapsedDirs.delete(dirId);
-        } else {
-          expState.collapsedDirs.add(dirId);
-        }
+        if (expState.collapsedDirs.has(dirId)) expState.collapsedDirs.delete(dirId);
+        else expState.collapsedDirs.add(dirId);
         renderGraphCanvas().then(fitGraphToViewport);
       });
     });
@@ -1069,35 +1146,45 @@
       });
     });
 
-    $("exp-edges-svg").querySelectorAll(".exp-edge-group").forEach((g) => {
-      g.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const meta = edgeMetaById.get(g.dataset.edgeId);
-        if (meta) selectEntity({ type: "edge", id: meta.id, edgeObj: meta }, edgesList);
+    const wireEdgeClicks = (root) => {
+      root.querySelectorAll("[data-edge-id]").forEach((g) => {
+        g.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const meta = edgeMetaById.get(g.dataset.edgeId);
+          if (meta) selectEntity({ type: "edge", id: meta.id, edgeObj: meta }, edgesList);
+        });
       });
-    });
+    };
+    wireEdgeClicks($("exp-edges-svg"));
+    wireEdgeClicks($("exp-edge-labels-svg"));
   }
 
   function renderLegend(isGenealogy) {
     const legend = $("exp-legend");
+    const primary = expState.data?.project?.primary_metric || "primary_metric";
+    const activeEv = expState.data?.project?.active_eval_version || "active";
     if (isGenealogy) {
       legend.innerHTML = `
-        <span><i class="lg-line solid"></i> finetune</span>
-        <span><i class="lg-line accent"></i> merge / slerp</span>
-        <span><i class="lg-line info-dot"></i> transplant / adapter</span>
-        <span>★ active-base frontier</span>`;
+        <span class="lg-item" title="Weight fine-tune derived directly from a single parent checkpoint"><i class="lg-line solid"></i> finetune</span>
+        <span class="lg-item" title="Multi-parent weight-space merge (e.g. WiSE-FT, SLERP, TIES)"><i class="lg-line accent"></i> merge / slerp</span>
+        <span class="lg-item" title="Cross-model component transplant (e.g. donor ViT + Procrustes) or LoRA adapter"><i class="lg-line info-dot"></i> transplant / adapter</span>
+        <span class="lg-item" title="Auto-computed: highest-scoring non-confounded model on ${esc(primary)} (${esc(activeEv)}) per base model"><span class="exp-star">★</span> frontier</span>
+        <span class="lg-item" title="Auto-computed MAP-Elites champion on a secondary capability niche (frontier_axes)"><span class="exp-niche-pip">◆</span> niche</span>`;
       return;
     }
     legend.innerHTML = `
-      <span><i class="lg-dot ep-verified_win"></i> verified_win</span>
-      <span><i class="lg-dot ep-stepping_stone"></i> stepping_stone</span>
-      <span><i class="lg-dot ep-conditional_kill"></i> conditional_kill (revivable)</span>
-      <span><i class="lg-dot ep-confounded"></i> confounded</span>
-      <span><i class="lg-dot ep-falsified"></i> falsified</span>
-      <span><i class="lg-dot is-planned"></i> planned / conditional</span>
-      <span><i class="lg-line accent"></i> reuses / merges</span>
-      <span><i class="lg-line info-dot"></i> transfers_method</span>
-      <span><i class="lg-line warn-dash"></i> triggers_if</span>`;
+      <span class="lg-item" title="Verified Win: beats control cleanly on primary metric + retention guardrails"><i class="lg-dot ep-verified_win"></i> verified_win</span>
+      <span class="lg-item" title="Stepping Stone: loses overall or incomplete, but wins a diagnostic/capability niche worth preserving"><i class="lg-dot ep-stepping_stone"></i> stepping_stone</span>
+      <span class="lg-item" title="Conditional Kill: failed under a named constraint (e.g. step budget) — revivable if protocol.revive_if holds"><i class="lg-dot ep-conditional_kill"></i> conditional_kill</span>
+      <span class="lg-item" title="Confounded: bug, data flaw, or provider warp invalidated the test; does NOT count against the hypothesis"><i class="lg-dot ep-confounded"></i> confounded</span>
+      <span class="lg-item" title="Falsified: clean null/regression under a verified unconfounded protocol or hard structural invariant"><i class="lg-dot ep-falsified"></i> falsified</span>
+      <span class="lg-item" title="Ready to Run: planned/conditional experiment whose upstream dependencies are all completed"><i class="lg-dot ep-ready"></i> ready</span>
+      <span class="lg-item" title="Planned / Conditional: future experiment waiting on upstream runs or gate conditions"><i class="lg-dot is-planned"></i> planned</span>
+      <span class="lg-item" title="Auto-computed Active-Base Frontier Champion on ${esc(primary)} (${esc(activeEv)})"><span class="exp-star">★</span> frontier</span>
+      <span class="lg-item" title="Auto-computed Per-Niche MAP-Elites Champion (frontier_axes in project.yaml)"><span class="exp-niche-pip">◆</span> niche</span>
+      <span class="lg-item" title="Reuses or merges methodology/weights from one or more parent experiments"><i class="lg-line accent"></i> reuses / merges</span>
+      <span class="lg-item" title="Transfers a methodology/recipe discovered on another base model"><i class="lg-line info-dot"></i> transfer</span>
+      <span class="lg-item" title="Conditional gate edge: downstream run unlocks only if the trigger condition holds"><i class="lg-line warn-dash"></i> triggers_if</span>`;
   }
 
   /* ==================== PAN / ZOOM VIEWPORT ==================== */
@@ -1116,9 +1203,9 @@
     const vh = vp.clientHeight || 580;
     const gw = expState.graphBounds.width || 900;
     const gh = expState.graphBounds.height || 580;
-    const scale = Math.max(0.28, Math.min(1.05, Math.min((vw - 32) / gw, (vh - 32) / gh)));
-    const x = Math.max(16, (vw - gw * scale) / 2);
-    const y = Math.max(16, (vh - gh * scale) / 2);
+    const scale = Math.max(0.26, Math.min(1.12, Math.min((vw - 24) / gw, (vh - 24) / gh)));
+    const x = Math.max(12, (vw - gw * scale) / 2);
+    const y = Math.max(12, (vh - gh * scale) / 2);
     expState.transform = { x, y, scale };
     applyCanvasTransform();
   }
@@ -1129,7 +1216,7 @@
     if (!box || !vp) return;
     const vw = vp.clientWidth || 900;
     const vh = vp.clientHeight || 580;
-    const scale = Math.max(0.7, Math.min(1.05, expState.transform.scale));
+    const scale = Math.max(0.75, Math.min(1.08, expState.transform.scale));
     expState.transform = {
       scale,
       x: vw / 2 - (box.x + box.width / 2) * scale,
@@ -1149,7 +1236,7 @@
 
     vp.addEventListener("mousedown", (ev) => {
       if (ev.button !== 0) return;
-      if (ev.target.closest(".exp-node, .exp-dir-collapsed, button")) return;
+      if (ev.target.closest(".exp-node, .exp-dir-collapsed, .exp-floating-tools, button")) return;
       dragging = true;
       startX = ev.clientX;
       startY = ev.clientY;
@@ -1199,7 +1286,6 @@
     }
     renderInspector();
     if (expState.view !== "state") {
-      // Update highlight classes without triggering full ELK layout unless cone changed.
       const layer = $("exp-nodes-layer");
       layer.querySelectorAll(".is-selected").forEach((el) => el.classList.remove("is-selected"));
       if (sel.type === "node") {
@@ -1282,6 +1368,7 @@
     const proto = node.protocol || {};
     const metricEntries = Object.values(node.metrics || {});
     const dir = getDirMap().get(node.direction);
+    const showCtrlCol = Boolean(proto.control && proto.control !== node.root_base && metricEntries.some((m) => m.delta_vs_control));
 
     const actionsHtml = `
       <div class="exp-insp-actions">
@@ -1293,6 +1380,10 @@
             : ""
         }
       </div>`;
+
+    const verdictBanner = node.verdict_reason
+      ? `<div class="exp-verdict-banner ep-${esc(node.epistemic)}"><strong>Verdict (${esc(node.epistemic)}):</strong> ${esc(node.verdict_reason)}</div>`
+      : "";
 
     const protoRows = [
       proto.hypothesis ? `<div class="exp-kv"><span>Hypothesis</span><div>${esc(proto.hypothesis)}</div></div>` : "",
@@ -1323,7 +1414,15 @@
         <div class="exp-insp-section">
           <h4>Bound Metrics (Auto-Parsed)</h4>
           <table class="exp-insp-table">
-            <thead><tr><th>Metric</th><th style="text-align:right">Val</th><th style="text-align:right">Δ Base</th><th></th></tr></thead>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th style="text-align:right">Val</th>
+                ${showCtrlCol ? `<th style="text-align:right" title="Delta vs Control ${esc(proto.control)}">Δ ${esc(proto.control)}</th>` : ""}
+                <th style="text-align:right">Δ Base</th>
+                <th></th>
+              </tr>
+            </thead>
             <tbody>
               ${metricEntries
                 .map((m) => {
@@ -1331,11 +1430,14 @@
                   const inspectBtn = canInspect
                     ? `<button class="exp-mini-link" data-deepdive-task="${esc(m.task_id)}" data-deepdive-run="${esc(m.run_id)}" type="button">Deep-dive →</button>`
                     : `<span class="exp-src-tag mono" title="${esc(m.source)}">${m.external ? "ext" : esc(m.eval_version)}</span>`;
+                  const hib = m.higher_is_better !== false;
+                  const dirHint = hib ? "" : ` <span class="exp-src-tag" title="Lower is better">↓</span>`;
                   return `
                     <tr>
-                      <td title="${esc(m.source)}">${esc(m.label)}</td>
+                      <td title="${esc(m.source)}">${esc(m.label)}${dirHint}</td>
                       <td class="mono" style="text-align:right">${esc(fmtMetricValue(m.value, m.fmt))}</td>
-                      <td class="mono" style="text-align:right">${fmtDeltaBadge(m.delta_vs_base, m.fmt) || "—"}</td>
+                      ${showCtrlCol ? `<td class="mono" style="text-align:right">${fmtDeltaBadge(m.delta_vs_control, m.fmt, hib) || "—"}</td>` : ""}
+                      <td class="mono" style="text-align:right">${fmtDeltaBadge(m.delta_vs_base, m.fmt, hib) || "—"}</td>
                       <td style="text-align:right">${inspectBtn}</td>
                     </tr>`;
                 })
@@ -1429,9 +1531,10 @@
           ${node.cost_usd !== null && node.cost_usd !== undefined ? `<span class="badge mono">$${Number(node.cost_usd).toFixed(2)}</span>` : ""}
         </div>
       </div>
+      ${verdictBanner}
       ${actionsHtml}
-      ${protoRows ? `<div class="exp-insp-section"><h4>Protocol &amp; Hypothesis</h4>${protoRows}</div>` : ""}
       ${metricsTable}
+      ${protoRows ? `<div class="exp-insp-section"><h4>Protocol &amp; Hypothesis</h4>${protoRows}</div>` : ""}
       ${ckptsHtml}
       ${node.body ? `<div class="exp-insp-section"><h4>Notes</h4><div class="md-body exp-insp-md">${renderMarkdown(node.body)}</div></div>` : ""}
       ${lineageHtml}
@@ -1580,13 +1683,40 @@
     wireMarkdownInteractiveLinks(panel);
   }
 
-  /* ==================== PROJECT STATE VIEW & GLOBAL SEARCH ==================== */
+  /* ==================== PROJECT STATE VIEW, FOCUS MODE & SEARCH ==================== */
 
   function renderStateView() {
     const body = $("exp-state-body");
     if (!body || !expState.data?.available) return;
     body.innerHTML = renderMarkdown(expState.data.state_markdown || "");
     wireMarkdownInteractiveLinks(body);
+  }
+
+  async function openStateAtSection(sectionSlug) {
+    await setView("state");
+    requestAnimationFrame(() => {
+      const wrap = $("exp-state-wrap");
+      const heading = $("exp-state-body")?.querySelector(`#${CSS.escape(sectionSlug)}`);
+      if (heading && wrap) {
+        heading.scrollIntoView({ behavior: "smooth", block: "start" });
+        heading.classList.remove("is-flash");
+        void heading.offsetWidth;
+        heading.classList.add("is-flash");
+      }
+    });
+  }
+
+  function toggleFocusMode(forceVal = null) {
+    expState.focusMode = forceVal !== null ? Boolean(forceVal) : !expState.focusMode;
+    document.body.classList.toggle("is-exp-focus", expState.focusMode);
+    const btn = $("exp-btn-focus-mode");
+    if (btn) {
+      btn.textContent = expState.focusMode ? "✕ Exit Focus" : "⛶ Focus";
+      btn.classList.toggle("is-active-focus", expState.focusMode);
+    }
+    if (expState.view !== "state") {
+      requestAnimationFrame(() => fitGraphToViewport());
+    }
   }
 
   async function setView(nextView) {
@@ -1630,6 +1760,12 @@
     if (expState.view === "state") {
       await setView("research");
     }
+    // If the searched/jumped node is currently hidden by modelFilter, switch cleanly to All Models.
+    if (!nodePassesFilter(node)) {
+      expState.modelFilter = "all";
+      $("exp-filter-model").value = "all";
+      await renderGraphCanvas();
+    }
     if (expState.view === "research" && expState.collapsedDirs.has(node.direction)) {
       expState.collapsedDirs.delete(node.direction);
       await renderGraphCanvas();
@@ -1658,6 +1794,7 @@
         n.title,
         n.direction,
         n.protocol?.hypothesis || "",
+        n.verdict_reason || "",
       ]
         .join(" ")
         .toLowerCase();
@@ -1742,6 +1879,7 @@
 
     $("exp-btn-fit").addEventListener("click", fitGraphToViewport);
     $("exp-btn-clear-focus").addEventListener("click", clearCausalCone);
+    $("exp-btn-focus-mode").addEventListener("click", () => toggleFocusMode());
 
     $("exp-zoom-in").addEventListener("click", () => {
       expState.transform.scale = Math.min(2.2, expState.transform.scale * 1.2);
@@ -1776,6 +1914,9 @@
         ev.preventDefault();
         searchIn.focus();
         searchIn.select();
+      } else if (ev.key.toLowerCase() === "f" && !inInput && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        ev.preventDefault();
+        toggleFocusMode();
       } else if (ev.key === "Escape") {
         if (!$("doc-drawer").hidden) {
           closeDocDrawer();
@@ -1783,6 +1924,8 @@
           $("exp-search-results").hidden = true;
         } else if (expState.coneIds) {
           clearCausalCone();
+        } else if (expState.focusMode) {
+          toggleFocusMode(false);
         }
       }
     });
@@ -1793,6 +1936,14 @@
       }
     });
 
+    let resizeTimer = null;
+    window.addEventListener("resize", () => {
+      const pageExp = $("page-experiments");
+      if (!pageExp || pageExp.hidden || expState.view === "state") return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => fitGraphToViewport(), 120);
+    });
+
     initPanZoom();
   }
 
@@ -1801,8 +1952,8 @@
       await loadExperiments(false);
       if (targetId && expState.data?.available) {
         await focusEntity(targetId, false);
-      } else if (expState.data?.available) {
-        fitGraphToViewport();
+      } else if (expState.data?.available && expState.view !== "state") {
+        requestAnimationFrame(() => fitGraphToViewport());
       }
     },
     reload: async () => {

@@ -794,11 +794,26 @@ class ExperimentGraphRepository:
             f"- **Active Eval Version:** `{self.project.active_eval_version}` · **Primary Metric:** `{self.project.primary_metric}`",
             f"- **Nodes:** {len(self.nodes)} across {len(self.directions)} directions · **Total Spend:** ${sum(r['spend_usd'] for r in rollups):.2f}",
             "",
-            "## Frontier & Niche Champions",
+            "## Next Queue (Unblocked Planned / Conditional / Re-eval)",
             "",
-            "| Axis / Niche | Champion | Verdict | Score | Δ vs Active Base | Eval |",
-            "|---|---|---|---:|---:|---|",
         ]
+
+        if ready:
+            for item in ready:
+                cond = f" — *{'; '.join(item['conditions'])}*" if item["conditions"] else ""
+                lines.append(f"- `{item['node_id']}` (`{item['direction']}`, `{item['kind']}`): {item['title']}{cond}")
+        else:
+            lines.append("- None currently queued.")
+
+        lines.extend(
+            [
+                "",
+                "## Frontier & Niche Champions",
+                "",
+                "| Axis / Niche | Champion | Verdict | Score | Δ vs Active Base | Eval |",
+                "|---|---|---|---:|---:|---|",
+            ]
+        )
 
         def fmt_val(val: float | int | str, fmt: str) -> str:
             if not isinstance(val, int | float):
@@ -855,14 +870,6 @@ class ExperimentGraphRepository:
                 ev_str = ", ".join(f"`{e}`" for e in ins.evidence)
                 suffix = f" ({ev_str})" if ev_str else ""
                 lines.append(f"- **[{d.id} · {ins.scope}]** {ins.text}{suffix}{active_tag}")
-
-        lines.extend(["", "## Next Queue (Unblocked Planned / Conditional / Re-eval)", ""])
-        if ready:
-            for item in ready:
-                cond = f" — *{'; '.join(item['conditions'])}*" if item["conditions"] else ""
-                lines.append(f"- `{item['node_id']}` (`{item['direction']}`, `{item['kind']}`): {item['title']}{cond}")
-        else:
-            lines.append("- None currently queued.")
 
         revivable = [n for n in self.nodes if n.epistemic == "conditional_kill" and n.protocol and n.protocol.revive_if]
         if revivable:
@@ -925,6 +932,7 @@ class ExperimentGraphRepository:
                         "value": m.value,
                         "fmt": m.fmt,
                         "eval_version": m.eval_version,
+                        "higher_is_better": m.higher_is_better,
                         "delta_vs_base": self._compute_delta(node.id, root_base, key),
                         "delta_vs_control": self._compute_delta(node.id, control_id, key),
                         "run_id": m.run_id,
@@ -949,6 +957,7 @@ class ExperimentGraphRepository:
                     ),
                     "status": node.status,
                     "epistemic": node.epistemic,
+                    "verdict_reason": node.verdict_reason,
                     "title": node.title,
                     "created": node.created,
                     "root_base": root_base,

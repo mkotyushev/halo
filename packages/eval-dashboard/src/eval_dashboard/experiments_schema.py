@@ -284,6 +284,7 @@ class ExperimentRecord(BaseModel):
     scope: str = "agnostic"
     status: ExperimentStatus = "completed"
     epistemic: EpistemicVerdict = "open"
+    verdict_reason: str = ""
     title: str = Field(min_length=1)
     created: str | None = None
     parents: list[ResearchEdge] = Field(default_factory=list)
