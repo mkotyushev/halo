@@ -20,7 +20,7 @@ from eval_dashboard.experiments_schema import (
 from eval_dashboard.loader import EvalRunRepository
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n(.*))?\Z", re.DOTALL)
-_PATH_TOKEN_RE = re.compile(r"([^\.\[\]]+)|\[(-?\d+)\]")
+_PATH_TOKEN_RE = re.compile(r"([^\.\[\]]+)|\[(-?\d+)\]|\[(?:'([^']+)'|\"([^\"]+)\")\]")
 
 COMPOSITE_LABELS: dict[str, tuple[str, str]] = {
     "tier1_perception": ("Tier 1", "pct"),
@@ -51,7 +51,8 @@ def resolve_json_path(payload: Any, path_expr: str) -> Any:
     if not tokens:
         raise KeyError(f"Empty JSON path expression: {path_expr!r}")
     for token in tokens:
-        key, idx = token.group(1), token.group(2)
+        key = token.group(1) or token.group(3) or token.group(4)
+        idx = token.group(2)
         if key is not None:
             if not isinstance(current, dict) or key not in current:
                 raise KeyError(f"Key {key!r} not found while resolving {path_expr!r}")

@@ -52,9 +52,9 @@ def _seed_sample_workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     _write_eval_run(runs_dir, "eval_cand_a_rf", {"rf_odv2_local": {"map50": 0.04}}, eval_version="v2")
     _write_eval_run(runs_dir, "eval_old_v1", {"refcoco_m": {"acc50": 0.35}, "ocrbench": {"accuracy": 0.71}}, eval_version="v1")
 
-    # Legacy diagnostic JSON with UTF-8 BOM and nested array.
+    # Legacy diagnostic JSON with UTF-8 BOM, nested array, and dotted key.
     (diag_dir / "legacy_probe.json").write_text(
-        json.dumps({"b2": {"sam3_r2": 0.3125, "history": [{"cos": 0.91}, {"cos": 0.96}]}}),
+        json.dumps({"b2": {"sam3_r2": 0.3125, "tau_0.50": {"f1": 0.78}, "history": [{"cos": 0.91}, {"cos": 0.96}]}}),
         encoding="utf-8-sig",
     )
     # Auto-discovered halo.diagnostic/1 sidecar.
@@ -181,6 +181,7 @@ def _seed_sample_workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
                 "metric_refs:",
                 '  sam3_r2: {ref: "legacy_probe.json::b2.sam3_r2", label: "SAM3 R2", fmt: num}',
                 '  last_cos: {ref: "legacy_probe.json::b2.history[-1].cos", label: "Doc Cos", fmt: num}',
+                '  tau50_f1: {ref: "legacy_probe.json::b2[\'tau_0.50\'].f1", label: "F1@0.5", fmt: pct}',
                 'docs: ["ideas/26-12-05-note.md"]',
                 "cost_usd: 4.5",
                 "pin_in_overview: true",
@@ -258,6 +259,7 @@ def test_store_multi_root_eval_versions_and_diagnostics(tmp_path: Path) -> None:
     assert e3["metrics"]["rf_odv2_local"]["value"] == pytest.approx(0.04)
     assert e3["metrics"]["sam3_r2"]["value"] == pytest.approx(0.3125)
     assert e3["metrics"]["last_cos"]["value"] == pytest.approx(0.96)
+    assert e3["metrics"]["tau50_f1"]["value"] == pytest.approx(0.78)
     assert e3["metrics"]["auto_r2"]["value"] == pytest.approx(0.42)
     assert e3["metrics"]["refcoco_m"]["delta_vs_base"]["diff"] == pytest.approx(0.25)
 
