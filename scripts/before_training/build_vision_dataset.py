@@ -937,7 +937,12 @@ def _collect_visual_qa_replay_rows(
         mcq = rec.get("mcq")
         if mcq_added < n_mcq and isinstance(mcq, dict):
             opts = mcq["options"]
-            opt_lines = "\n".join(f"({letter}) {opts[letter]}" for letter in ("A", "B", "C", "D"))
+            correct_text = opts[mcq["answer"]]
+            shuffled_vals = [opts[letter] for letter in ("A", "B", "C", "D")]
+            rng.shuffle(shuffled_vals)
+            letters = ("A", "B", "C", "D")
+            remapped_answer = letters[shuffled_vals.index(correct_text)]
+            opt_lines = "\n".join(f"({letter}) {val}" for letter, val in zip(letters, shuffled_vals, strict=True))
             prompt = (
                 f"{mcq['question']}\n{opt_lines}\n"
                 "Respond with ONLY the letter of the correct option (e.g. A, B, C, or D)."
@@ -946,9 +951,9 @@ def _collect_visual_qa_replay_rows(
                 make_halo_row(
                     system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
                     user_text=prompt,
-                    assistant_text=mcq["answer"],
+                    assistant_text=remapped_answer,
                     images=[img],
-                    answer=mcq["answer"],
+                    answer=remapped_answer,
                     solution="",
                     confidence=0.9,
                     source="self_replay_visual_mcq",
@@ -2341,7 +2346,9 @@ def _compute_format_and_count_audit(rows: list[dict[str, Any]]) -> dict[str, Any
     """Summarize answer-format balance, counting-bucket stratification, and dense-OD box counts."""
     bare_int = 0
     mcq_letter = 0
+    mcq_letter_hist: Counter[str] = Counter()
     yes_no = 0
+    yes_no_hist: Counter[str] = Counter()
     short_non_digit = 0
     count_buckets: Counter[str] = Counter()
     dense_box_counts: list[int] = []
@@ -2354,8 +2361,10 @@ def _compute_format_and_count_audit(rows: list[dict[str, Any]]) -> dict[str, Any
             bare_int += 1
         elif re.fullmatch(r"\(?[A-J]\)?", ans):
             mcq_letter += 1
+            mcq_letter_hist[ans.strip("()")] += 1
         elif ans.lower() in ("yes", "no"):
             yes_no += 1
+            yes_no_hist[ans.lower()] += 1
         elif len(ans) <= 24 and not _DIGIT_RE.search(ans) and ans != "[]":
             short_non_digit += 1
 
@@ -2397,8 +2406,10 @@ def _compute_format_and_count_audit(rows: list[dict[str, Any]]) -> dict[str, Any
         "bare_int_pct": round(100.0 * bare_int / n, 2),
         "mcq_letter_rows": mcq_letter,
         "mcq_letter_pct": round(100.0 * mcq_letter / n, 2),
+        "mcq_letter_counts": dict(sorted(mcq_letter_hist.items())),
         "yes_no_rows": yes_no,
         "yes_no_pct": round(100.0 * yes_no / n, 2),
+        "yes_no_counts": dict(sorted(yes_no_hist.items())),
         "short_non_digit_rows": short_non_digit,
         "counting_bucket_counts": {b: count_buckets.get(b, 0) for b in COUNT_STRATA_BUCKETS},
         "dense_multiclass_stats": dense_stats,
