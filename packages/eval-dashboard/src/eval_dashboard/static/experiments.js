@@ -401,6 +401,14 @@
     const activeEv = data.project.active_eval_version;
 
     const parts = [];
+    if (readyCount > 0) {
+      parts.push(`
+        <button class="exp-frontier-chip is-ready" id="exp-chip-ready" type="button" title="Jump directly to Next Queue in Project State">
+          <span>▶</span>
+          <span>${readyCount} ready</span>
+        </button>`);
+    }
+
     if (active) {
       const deltaHtml =
         active.delta_vs_base !== null && active.delta_vs_base !== undefined
@@ -431,14 +439,6 @@
           <span class="mono"><strong>${esc(niche.node_id)}</strong></span>
           <span class="mono">${fmtMetricValue(niche.value, niche.fmt)}</span>
           ${fmtDeltaBadge(niche.delta_vs_active_base, niche.fmt, true)}
-        </button>`);
-    }
-
-    if (readyCount > 0) {
-      parts.push(`
-        <button class="exp-frontier-chip is-ready" id="exp-chip-ready" type="button" title="Jump directly to Next Queue in Project State">
-          <span>▶</span>
-          <span>${readyCount} ready</span>
         </button>`);
     }
 

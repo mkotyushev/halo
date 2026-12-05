@@ -970,7 +970,7 @@ body.is-experiments-page.is-exp-focus .exp-frontier-strip { display: none; }
 }
 .exp-frontier-chip:hover { border-color: var(--accent); background: var(--accent-soft); }
 .exp-frontier-chip.is-primary { border-color: var(--accent); background: var(--accent-soft); }
-.exp-frontier-chip.is-ready { border-color: var(--info); color: var(--info); background: var(--info-bg); font-weight: 600; margin-left: auto; }
+.exp-frontier-chip.is-ready { border-color: var(--info); color: var(--info); background: var(--info-bg); font-weight: 600; }
 .exp-chip-axis { color: var(--ink-muted); }
 .exp-chip-title { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .exp-star { color: var(--warn); font-size: 12px; }
