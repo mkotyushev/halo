@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import json
 import random
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
+from datasets import load_dataset, load_from_disk
 from PIL import Image
 
 from scripts.before_training.build_vision_dataset import (
@@ -16,9 +20,12 @@ from scripts.before_training.build_vision_dataset import (
     build_count_mcq_row,
     build_dense_collage_2x2,
     build_dense_crop,
+    build_disk_backed_dataset,
     build_multiclass_detection_row,
     build_nested_stratified_slice,
     build_rotated_dense_scene,
+    decode_row_image,
+    encode_row_images,
     parse_visual_qa_json,
     resolve_adaptive_side,
     resolve_count_bucket,
@@ -26,9 +33,10 @@ from scripts.before_training.build_vision_dataset import (
 from scripts.before_training.precompute_spatial_targets import (
     _extract_query_phrase,
     _is_multiclass_detection_row,
+    _override_sam3_presence_for_positive_gt,
     _parse_gt_boxes_1000,
 )
-from scripts.eval.vision_dedup import DEFAULT_TRAIN_SYSTEM_PROMPT, make_halo_row
+from scripts.eval.vision_dedup import DEFAULT_TRAIN_SYSTEM_PROMPT, HALO_VLM_FEATURES, make_halo_row
 
 
 def test_resolve_count_bucket_and_adaptive_side_cap_dense_square_tokens():
@@ -222,6 +230,52 @@ def test_nested_stratified_slice_and_format_audit_enforce_split_isolation():
     assert fmt_audit["counting_bucket_counts"]["7"] > 0
     assert fmt_audit["dense_multiclass_stats"]["rows"] > 0
     assert fmt_audit["dense_multiclass_stats"]["tiny_lt1pct_rate"] == 1.0
+
+
+def test_disk_backed_jpeg_dataset_roundtrip_and_unveil_presence_override(tmp_path: Path):
+    img = Image.new("RGB", (320, 240), color=(45, 90, 180))
+    rows = [
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text=f"Row {i}",
+            assistant_text="A",
+            images=[img],
+            answer="A",
+            solution="",
+            confidence=1.0,
+            source="unit_test",
+            task_type="self_replay_vqa",
+        )
+        for i in range(6)
+    ]
+    encode_row_images(rows, quality=95)
+    assert isinstance(rows[0]["images"][0], dict)
+    assert rows[0]["images"][0]["bytes"][:2] == b"\xff\xd8"  # JPEG magic bytes
+    assert decode_row_image(rows[0]["images"][0]).size == (320, 240)
+
+    cache_dir = tmp_path / "arrow_cache"
+    ds_a = build_disk_backed_dataset(rows[:4], HALO_VLM_FEATURES, cache_dir=cache_dir, tag="train", writer_batch_size=2)
+    ds_b = build_disk_backed_dataset(rows[4:], HALO_VLM_FEATURES, cache_dir=cache_dir, tag="test", writer_batch_size=2)
+    assert len(ds_a) == 4 and len(ds_b) == 2
+
+    disk_path = tmp_path / "saved_ds"
+    pq_path = tmp_path / "saved.parquet"
+    ds_a.save_to_disk(str(disk_path), max_shard_size="1MB")
+    ds_a.to_parquet(str(pq_path), batch_size=2)
+
+    reloaded = load_from_disk(str(disk_path))
+    assert len(reloaded) == 4 and reloaded[0]["images"][0].size == (320, 240)
+    reloaded_pq = load_dataset("parquet", data_files=str(pq_path), split="train")
+    assert len(reloaded_pq) == 4 and reloaded_pq[0]["images"][0].size == (320, 240)
+
+    # UNVEIL presence override disables presence_logits on positive-GT rows and leaves it untouched when disabled.
+    out_on = SimpleNamespace(presence_logits=torch.tensor([[-5.0]]))
+    _override_sam3_presence_for_positive_gt(out_on, enabled=True)
+    assert out_on.presence_logits is None
+
+    out_off = SimpleNamespace(presence_logits=torch.tensor([[-5.0]]))
+    _override_sam3_presence_for_positive_gt(out_off, enabled=False)
+    assert out_off.presence_logits is not None and float(out_off.presence_logits.item()) == -5.0
 
 
 if __name__ == "__main__":
