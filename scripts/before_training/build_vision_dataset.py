@@ -1198,6 +1198,29 @@ def _collect_openimages_scale20k(
         sha, dh, ph = compute_image_fingerprints(img_672)
         audit["candidates_scanned"] += 1
         oi_scanned += 1
+        if oi_scanned % 1000 == 0:
+            logger.info(
+                "OpenImages scan=%d | dense=%d/%d crop=%d/%d rot=%d/%d col=%d/%d det=%d/%d abs=%d/%d ref=%d/%d cbox=%d/%d pool=%d/%d",
+                oi_scanned,
+                len(rows_dense_det),
+                n_dense_native,
+                len(rows_dense_crop),
+                n_dense_crop,
+                len(rows_dense_rot),
+                n_dense_rot,
+                len(collage_tiles) // 4,
+                n_dense_collage,
+                len(rows_det),
+                n_det,
+                len(rows_absent),
+                n_absent,
+                len(ref_candidates),
+                n_ref,
+                len(rows_count_boxes),
+                n_count_boxes,
+                len(replay_image_pool),
+                replay_pool_limit,
+            )
         collision = eval_index.check_collision(sha, dh, ph, threshold=phash_threshold + 1)
         if collision is not None:
             audit[f"dropped_{collision}"] += 1
@@ -1395,28 +1418,6 @@ def _collect_openimages_scale20k(
                 )
                 gkeys_absent.append(sha)
                 continue
-
-        if audit["candidates_scanned"] % 5000 == 0:
-            logger.info(
-                "OpenImages scan=%d | dense=%d/%d crop=%d/%d rot=%d/%d col=%d/%d det=%d/%d abs=%d/%d ref=%d/%d cbox=%d/%d",
-                audit["candidates_scanned"],
-                len(rows_dense_det),
-                n_dense_native,
-                len(rows_dense_crop),
-                n_dense_crop,
-                len(rows_dense_rot),
-                n_dense_rot,
-                len(collage_tiles) // 4,
-                n_dense_collage,
-                len(rows_det),
-                n_det,
-                len(rows_absent),
-                n_absent,
-                len(ref_candidates),
-                n_ref,
-                len(rows_count_boxes),
-                n_count_boxes,
-            )
 
     # Assemble 2x2 dense collages from dedicated non-shared collage tiles.
     rows_dense_collage: list[dict[str, Any]] = []
@@ -2580,7 +2581,7 @@ def main(argv: list[str] | None = None) -> None:
                 n_absent=n_absent,
                 n_ref=n_ref,
                 n_count_boxes=n_count_boxes + count_shortfall,
-                replay_pool_limit=max(2500, n_replay_open_vqa + n_replay_vis_mcq + 500),
+                replay_pool_limit=max(16, int(math.ceil(max(n_replay_open_vqa, n_replay_vis_mcq) * 1.4)) + 32),
                 eval_index=eval_index,
                 phash_threshold=args.phash_threshold,
                 ref_provider=args.ref_provider,
