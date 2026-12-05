@@ -406,12 +406,13 @@
         active.delta_vs_base !== null && active.delta_vs_base !== undefined
           ? fmtDeltaBadge({ diff: active.delta_vs_base, version_mismatch: false }, "pct", true)
           : "";
-      const tip = `Auto-computed Active-Base Frontier Champion on ${active.metric} (${activeEv}). Click to focus its causal cone.`;
+      const tip = `Auto-computed Active-Base Frontier Champion: ${active.best_node_id} ${active.best_title} on ${active.metric} (${activeEv}). Click to focus its causal cone.`;
+      const shortAlias = getNodeMap().get(active.best_node_id)?.aliases?.[0] || active.best_title;
       parts.push(`
         <button class="exp-frontier-chip is-primary" data-frontier-id="${esc(active.best_node_id)}" type="button" title="${esc(tip)}">
           <span class="exp-star">★</span>
           <span class="mono"><strong>${esc(active.best_node_id)}</strong></span>
-          <span class="exp-chip-title">${esc(active.best_title)}</span>
+          <span class="exp-chip-title">${esc(shortAlias)}</span>
           <span class="mono">${fmtMetricValue(active.score, "pct")}</span>
           ${deltaHtml}
         </button>`);
@@ -1070,8 +1071,8 @@
 
         const badgeText = meta.isMeta
           ? `×${meta.count}`
-          : meta.rel === "triggers_if" && meta.condition
-            ? `if ${meta.condition.length > 16 ? `${meta.condition.slice(0, 15)}…` : meta.condition}`
+          : meta.rel === "triggers_if"
+            ? "if"
             : isGenealogy
               ? meta.rel
               : meta.rel === "transfers_method"
@@ -1079,8 +1080,8 @@
                 : "";
         if (badgeText) {
           const mid = sectionMidpoint(sec, offset);
-          const w = Math.max(32, badgeText.length * 6.0 + 12);
-          const tip = meta.condition ? `if ${meta.condition}` : meta.note || meta.rel;
+          const w = Math.max(24, badgeText.length * 6.2 + 10);
+          const tip = meta.condition ? `triggers_if: ${meta.condition}` : meta.note || meta.rel;
           labelSvgParts.push(
             `<g class="exp-edge-label-hit ${isDimmed ? "is-dimmed" : ""} ${meta.rel === "triggers_if" ? "is-gate" : ""}" data-edge-id="${esc(meta.id)}">` +
               `<title>${esc(tip)}</title>` +
