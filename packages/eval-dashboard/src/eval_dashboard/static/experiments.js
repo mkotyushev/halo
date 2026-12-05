@@ -518,15 +518,32 @@
     return expState.elk;
   }
 
-  function cardHeightForNode(node, isGhost) {
+  function cardHeightForNode(node, isGhost, bridgeCount = 0) {
     if (isGhost) return 78;
     const chipCount = (node.card_metrics || []).length;
     const hasGate = (node.parents || []).some((e) => e.rel === "triggers_if" && e.condition);
-    if (chipCount >= 2 || hasGate) return 124;
-    return 106;
+    const base = chipCount >= 2 || hasGate ? 120 : 104;
+    return bridgeCount > 0 ? base + 24 : base;
   }
 
-  function buildResearchElkGraph() {
+  function isFrontierNode(node, readyRunIds) {
+    return (
+      readyRunIds.has(node.id) ||
+      node.status === "running" ||
+      node.status === "planned" ||
+      node.status === "conditional"
+    );
+  }
+
+  /**
+   * Deterministic Horizontal Swimlane layout for Research Graph (Option A + Secondary Cross-Lane Bridges):
+   * - Every node stays strictly inside its own D## horizontal swimlane (zero nodes fall out of their direction).
+   * - Columns are global topological layers: Completed History (left) | ▼ READY FRONTIER (aligned band) | Downstream Pipeline (right).
+   * - Intra-lane edges + primary cross-lane causal spine (triggers_if, transfers_method, unbacked builds_on, orphan-guard) render as crisp wires.
+   * - Secondary cross-lane links (reuses, fixes_confound, uses_data, evaluates, tests, merges, and redundant cross-lane builds_on) render as
+   *   compact interactive Bridge Chips on the target card — hovering, selecting, or highlighting cone draws the live bezier bridge arc.
+   */
+  function buildSwimlaneResearchLayout(readyRunIds) {
     const data = expState.data;
     const nodeMap = getNodeMap();
     const visibleNodes = data.nodes.filter(nodePassesFilter);
@@ -541,69 +558,535 @@
     const allNodes = [...visibleNodes, ...[...ghostIds].map((id) => nodeMap.get(id)).filter(Boolean)];
     const allIds = new Set(allNodes.map((n) => n.id));
 
-    const nodesByDir = new Map();
+    const frontierIds = new Set();
+    const dirFrontierStats = new Map();
     for (const n of allNodes) {
-      if (!nodesByDir.has(n.direction)) nodesByDir.set(n.direction, []);
-      nodesByDir.get(n.direction).push(n);
-    }
-
-    const children = [];
-    const collapsedSet = expState.collapsedDirs;
-
-    for (const d of data.directions) {
-      const members = nodesByDir.get(d.id) || [];
-      if (!members.length) continue;
-      if (collapsedSet.has(d.id)) {
-        children.push({
-          id: d.id,
-          width: 280,
-          height: 86,
-          _kind: "direction-collapsed",
-          _dir: d,
-        });
-      } else {
-        children.push({
-          id: d.id,
-          _kind: "direction-expanded",
-          _dir: d,
-          layoutOptions: {
-            "elk.padding": "[top=46,left=16,bottom=16,right=16]",
-            "elk.spacing.nodeNode": "22",
-            "elk.layered.spacing.nodeNodeBetweenLayers": "78",
-          },
-          children: members.map((n) => {
-            const isGhost = ghostIds.has(n.id);
-            return {
-              id: n.id,
-              width: isGhost ? 210 : 256,
-              height: cardHeightForNode(n, isGhost),
-              _kind: "node",
-              _node: n,
-              _ghost: isGhost,
-            };
-          }),
-        });
+      if (!ghostIds.has(n.id) && isFrontierNode(n, readyRunIds)) {
+        frontierIds.add(n.id);
+        if (!dirFrontierStats.has(n.direction)) {
+          dirFrontierStats.set(n.direction, { ready: 0, running: 0, planned: 0 });
+        }
+        const st = dirFrontierStats.get(n.direction);
+        if (readyRunIds.has(n.id)) st.ready += 1;
+        else if (n.status === "running") st.running += 1;
+        else st.planned += 1;
       }
     }
 
-    const mapEndpoint = (nodeId) => {
-      const node = nodeMap.get(nodeId);
-      if (!node) return null;
-      if (collapsedSet.has(node.direction)) return node.direction;
-      return nodeId;
+    const frontierBandIds = new Set();
+    for (const n of allNodes) {
+      if (!frontierIds.has(n.id)) continue;
+      const hasFrontierParent = (n.parents || []).some((p) => frontierIds.has(p.id));
+      if (readyRunIds.has(n.id) || (n.status === "running" && !hasFrontierParent)) {
+        frontierBandIds.add(n.id);
+      }
+    }
+
+    const dirOrder = data.directions.map((d) => d.id);
+    const dirIndex = new Map(dirOrder.map((id, idx) => [id, idx]));
+    const collapsedSet = expState.collapsedDirs;
+
+    // Group visible nodes by direction into completed history vs active frontier.
+    const histByDir = new Map();
+    const frontByDir = new Map();
+    for (const d of data.directions) {
+      histByDir.set(d.id, []);
+      frontByDir.set(d.id, []);
+    }
+    for (const n of allNodes) {
+      if (!histByDir.has(n.direction)) continue;
+      if (frontierIds.has(n.id)) frontByDir.get(n.direction).push(n);
+      else histByDir.get(n.direction).push(n);
+    }
+
+    // 1. Compute global topological depth for all completed history nodes.
+    const histNodes = allNodes.filter((n) => !frontierIds.has(n.id));
+    const histIdSet = new Set(histNodes.map((n) => n.id));
+    const histParents = new Map();
+    for (const n of histNodes) histParents.set(n.id, []);
+    for (const e of data.research_edges) {
+      if (histIdSet.has(e.source) && histIdSet.has(e.target)) {
+        histParents.get(e.target).push(e.source);
+      }
+    }
+    const histDepthMemo = new Map();
+    const getHistDepth = (id, stack = new Set()) => {
+      if (histDepthMemo.has(id)) return histDepthMemo.get(id);
+      if (stack.has(id)) return 0;
+      stack.add(id);
+      let d = 0;
+      for (const p of histParents.get(id) || []) {
+        d = Math.max(d, getHistDepth(p, stack) + 1);
+      }
+      stack.delete(id);
+      histDepthMemo.set(id, d);
+      return d;
     };
+    for (const n of histNodes) getHistDepth(n.id);
+
+    // Compress history columns across currently expanded history nodes (1 column when all histories are collapsed).
+    const expandedHistDepths = new Set();
+    for (const d of data.directions) {
+      if (!collapsedSet.has(d.id)) {
+        for (const n of histByDir.get(d.id) || []) {
+          expandedHistDepths.add(histDepthMemo.get(n.id) || 0);
+        }
+      }
+    }
+    const sortedExpandedDepths = [...expandedHistDepths].sort((a, b) => a - b);
+    const depthToHistCol = new Map(sortedExpandedDepths.map((dep, idx) => [dep, idx]));
+    const anyHistNodes = histNodes.length > 0;
+    const histColCount = anyHistNodes ? Math.max(1, sortedExpandedDepths.length) : 0;
+    const frontierCol = histColCount;
+
+    // 2. Compute global frontier columns: Partition 1 (frontierBand) locked at frontierCol; Partition 2 flows right.
+    const frontParents = new Map();
+    for (const id of frontierIds) frontParents.set(id, []);
+    for (const e of data.research_edges) {
+      if (frontierIds.has(e.source) && frontierIds.has(e.target)) {
+        frontParents.get(e.target).push(e.source);
+      }
+    }
+    const frontColMemo = new Map();
+    const getFrontCol = (id, stack = new Set()) => {
+      if (frontColMemo.has(id)) return frontColMemo.get(id);
+      if (frontierBandIds.has(id)) {
+        frontColMemo.set(id, frontierCol);
+        return frontierCol;
+      }
+      if (stack.has(id)) return frontierCol + 1;
+      stack.add(id);
+      let c = frontierCol + 1;
+      for (const p of frontParents.get(id) || []) {
+        c = Math.max(c, getFrontCol(p, stack) + 1);
+      }
+      stack.delete(id);
+      frontColMemo.set(id, c);
+      return c;
+    };
+    let maxCol = Math.max(0, histColCount - 1);
+    for (const id of frontierIds) {
+      maxCol = Math.max(maxCol, getFrontCol(id));
+    }
+
+    // 3. Classify visible edges into Primary Wires vs Secondary Cross-Lane Bridges.
+    const visibleEdges = data.research_edges.filter((e) => allIds.has(e.source) && allIds.has(e.target));
+
+    const mapRenderEndpoint = (nodeId) => {
+      const n = nodeMap.get(nodeId);
+      if (!n) return null;
+      if (frontierIds.has(nodeId)) return { id: nodeId, dir: n.direction, isCollapsedHist: false };
+      if (collapsedSet.has(n.direction)) return { id: `hist:${n.direction}`, dir: n.direction, isCollapsedHist: true };
+      return { id: nodeId, dir: n.direction, isCollapsedHist: false };
+    };
+
+    // Determine whether each visible target node already has an intra-lane or triggers_if/transfers_method parent.
+    const targetHasStrongWire = new Set();
+    for (const e of visibleEdges) {
+      const srcN = nodeMap.get(e.source);
+      const tgtN = nodeMap.get(e.target);
+      if (!srcN || !tgtN) continue;
+      if (srcN.direction === tgtN.direction && !(collapsedSet.has(srcN.direction) && !frontierIds.has(e.source) && !frontierIds.has(e.target))) {
+        targetHasStrongWire.add(e.target);
+      } else if (e.rel === "triggers_if" || e.rel === "transfers_method") {
+        targetHasStrongWire.add(e.target);
+      }
+    }
+
+    // Pre-pass: classify each raw edge as wire vs bridge, then promote closest-lane parent if a frontier node would have 0 incoming wires.
+    const rawWireFlags = new Map();
+    const incomingByTarget = new Map();
+    for (const e of visibleEdges) {
+      const srcN = nodeMap.get(e.source);
+      const tgtN = nodeMap.get(e.target);
+      if (!srcN || !tgtN) continue;
+      if (!incomingByTarget.has(e.target)) incomingByTarget.set(e.target, []);
+      incomingByTarget.get(e.target).push(e);
+
+      const sameDir = srcN.direction === tgtN.direction;
+      if (sameDir) {
+        rawWireFlags.set(e.id, true);
+      } else if (e.rel === "triggers_if" || e.rel === "transfers_method") {
+        rawWireFlags.set(e.id, true);
+      } else if (e.rel === "builds_on" && !targetHasStrongWire.has(e.target)) {
+        rawWireFlags.set(e.id, true);
+      } else {
+        rawWireFlags.set(e.id, false);
+      }
+    }
+
+    // Orphan-guard: if a frontier node (or expanded history node) has incoming edges but 0 incoming wires, promote the nearest-lane parent to a wire.
+    for (const [tgtId, inEdges] of incomingByTarget.entries()) {
+      const tgtN = nodeMap.get(tgtId);
+      if (!tgtN) continue;
+      if (!frontierIds.has(tgtId) && collapsedSet.has(tgtN.direction)) continue;
+      const hasWire = inEdges.some((e) => rawWireFlags.get(e.id));
+      if (!hasWire && inEdges.length > 0) {
+        const tgtIdx = dirIndex.get(tgtN.direction) ?? 0;
+        const ranked = [...inEdges].sort((a, b) => {
+          const da = Math.abs((dirIndex.get(nodeMap.get(a.source)?.direction) ?? 0) - tgtIdx);
+          const db = Math.abs((dirIndex.get(nodeMap.get(b.source)?.direction) ?? 0) - tgtIdx);
+          if (da !== db) return da - db;
+          return a.source.localeCompare(b.source);
+        });
+        rawWireFlags.set(ranked[0].id, true);
+      }
+    }
+
+    // Aggregate wires & bridges on rendered endpoints (collapsing completed history endpoints into `hist:D##`).
+    const wireMap = new Map();
+    const bridgeMap = new Map();
+    const bridgesByTarget = new Map(); // renderedTargetId -> bridgeMeta[]
+
+    for (const e of visibleEdges) {
+      const srcEp = mapRenderEndpoint(e.source);
+      const tgtEp = mapRenderEndpoint(e.target);
+      if (!srcEp || !tgtEp || srcEp.id === tgtEp.id) continue;
+      // Suppress collapsed-history -> collapsed-history macro wires in swimlane view so the left column stays ultra-clean
+      // (macro direction-to-direction DAG is one click away in Folded mode).
+      if (srcEp.isCollapsedHist && tgtEp.isCollapsedHist) continue;
+
+      const isWire = Boolean(rawWireFlags.get(e.id));
+      const isMeta = srcEp.isCollapsedHist || tgtEp.isCollapsedHist;
+
+      if (isWire) {
+        const key = isMeta ? `w:${srcEp.id}->${tgtEp.id}` : `w:${srcEp.id}->${tgtEp.id}:${e.rel}`;
+        if (!wireMap.has(key)) {
+          wireMap.set(key, {
+            id: isMeta ? `wire-${srcEp.id}-${tgtEp.id}` : e.id,
+            source: srcEp.id,
+            target: tgtEp.id,
+            sourceDir: srcEp.dir,
+            targetDir: tgtEp.dir,
+            rel: e.rel,
+            note: e.note,
+            condition: e.condition,
+            count: 1,
+            isMeta,
+            isBridge: false,
+            originalEdges: [e],
+          });
+        } else {
+          const prev = wireMap.get(key);
+          prev.count += 1;
+          prev.originalEdges.push(e);
+          if (e.rel === "triggers_if") {
+            prev.rel = "triggers_if";
+            prev.condition = prev.condition || e.condition;
+          }
+        }
+      } else {
+        // Group secondary cross-lane bridges cleanly per (sourceDir, targetNode) so chips stay compact (e.g. `⇠ D04:E026+`).
+        const bKey = `b:${srcEp.id}->${tgtEp.id}`;
+        if (!bridgeMap.has(bKey)) {
+          const rec = {
+            id: `bridge-${srcEp.id}-${tgtEp.id}`,
+            source: srcEp.id,
+            target: tgtEp.id,
+            sourceDir: srcEp.dir,
+            targetDir: tgtEp.dir,
+            rel: e.rel,
+            note: e.note,
+            condition: e.condition,
+            count: 1,
+            isMeta,
+            isBridge: true,
+            originalEdges: [e],
+          };
+          bridgeMap.set(bKey, rec);
+          if (!bridgesByTarget.has(tgtEp.id)) bridgesByTarget.set(tgtEp.id, []);
+          bridgesByTarget.get(tgtEp.id).push(rec);
+        } else {
+          const prev = bridgeMap.get(bKey);
+          prev.count += 1;
+          prev.originalEdges.push(e);
+        }
+      }
+    }
+
+    // 4. Compute column X coordinates and place cards inside each direction's swimlane!
+    const COL_W = 246;
+    const COL_GAP = 54;
+    const FRONTIER_EXTRA_GAP = 26;
+    const PAD_LEFT = 22;
+    const PAD_TOP = 34;
+    const PAD_RIGHT = 24;
+    const PAD_BOTTOM = 22;
+    const LANE_HEADER_H = 34;
+    const LANE_PAD_X = 14;
+    const LANE_PAD_TOP = 12;
+    const LANE_PAD_BOTTOM = 14;
+    const LANE_GAP_Y = 12;
+    const CELL_GAP_Y = 10;
+
+    const totalCols = Math.max(1, maxCol + 1);
+    const colX = [];
+    let curX = PAD_LEFT + LANE_PAD_X;
+    for (let c = 0; c < totalCols; c++) {
+      if (frontierIds.size > 0 && histColCount > 0 && c === frontierCol) {
+        curX += FRONTIER_EXTRA_GAP;
+      }
+      colX.push(curX);
+      curX += COL_W + COL_GAP;
+    }
+    const laneLeft = PAD_LEFT;
+    const laneWidth = Math.max(600, curX - COL_GAP + LANE_PAD_X - laneLeft);
+
+    // Map each rendered item (expanded history node, collapsed history card, or frontier node) to its column.
+    const itemCol = new Map();
+    const lanes = [];
+    const activeDirections = data.directions.filter(
+      (d) => (histByDir.get(d.id)?.length || 0) > 0 || (frontByDir.get(d.id)?.length || 0) > 0
+    );
+
+    // Determine collapsed history column per direction (right against frontier in Default; safe upstream column in Custom).
+    for (const d of activeDirections) {
+      const hNodes = histByDir.get(d.id) || [];
+      if (collapsedSet.has(d.id) && hNodes.length > 0) {
+        let c = Math.max(0, histColCount - 1);
+        if (histColCount > 1) {
+          // If this collapsed direction feeds any expanded history node by wire, keep it strictly left of the earliest target col.
+          let earliestTarget = histColCount;
+          for (const w of wireMap.values()) {
+            if (w.source === `hist:${d.id}` && !frontierIds.has(w.target)) {
+              const td = depthToHistCol.get(histDepthMemo.get(w.target) || 0);
+              if (td !== undefined) earliestTarget = Math.min(earliestTarget, td);
+            }
+          }
+          if (earliestTarget < histColCount) c = Math.max(0, earliestTarget - 1);
+        }
+        itemCol.set(`hist:${d.id}`, c);
+      } else {
+        for (const n of hNodes) {
+          itemCol.set(n.id, depthToHistCol.get(histDepthMemo.get(n.id) || 0) || 0);
+        }
+      }
+      for (const n of frontByDir.get(d.id) || []) {
+        itemCol.set(n.id, getFrontCol(n.id));
+      }
+    }
+
+    // Place lanes top-to-bottom and cards cleanly inside each (lane, col) cell.
+    const placedNodes = new Map(); // id -> { x, y, width, height, kind, ... }
+    const placedLanes = [];
+    let curY = PAD_TOP;
+
+    for (const d of activeDirections) {
+      const hNodes = histByDir.get(d.id) || [];
+      const fNodes = frontByDir.get(d.id) || [];
+      const isHistCollapsed = collapsedSet.has(d.id);
+      const isCompactCompletedLane = isHistCollapsed && fNodes.length === 0;
+
+      if (isCompactCompletedLane) {
+        const laneH = 44;
+        const laneRect = {
+          id: d.id,
+          dir: d,
+          x: laneLeft,
+          y: curY,
+          width: laneWidth,
+          height: laneH,
+          isCompact: true,
+          isHistCollapsed: true,
+          histIds: hNodes.map((n) => n.id),
+          frontierStats: dirFrontierStats.get(d.id) || null,
+        };
+        placedLanes.push(laneRect);
+        // Anchor `hist:D##` onto the left summary slice of the compact bar so hover bridge arcs land cleanly on it!
+        placedNodes.set(`hist:${d.id}`, {
+          id: `hist:${d.id}`,
+          x: laneLeft + LANE_PAD_X,
+          y: curY + 4,
+          width: COL_W,
+          height: laneH - 8,
+          kind: "hist-compact-anchor",
+          dir: d,
+          memberIds: hNodes.map((n) => n.id),
+        });
+        curY += laneH + LANE_GAP_Y;
+        continue;
+      }
+
+      // Collect items per column inside this lane.
+      const cells = new Map();
+      const addCellItem = (col, item) => {
+        if (!cells.has(col)) cells.set(col, []);
+        cells.get(col).push(item);
+      };
+
+      if (hNodes.length > 0) {
+        if (isHistCollapsed) {
+          const cid = `hist:${d.id}`;
+          addCellItem(itemCol.get(cid) || 0, {
+            id: cid,
+            kind: "hist-card",
+            dir: d,
+            memberIds: hNodes.map((n) => n.id),
+            frontierStats: dirFrontierStats.get(d.id) || null,
+            width: COL_W,
+            height: 92,
+          });
+        } else {
+          for (const n of hNodes) {
+            const isGhost = ghostIds.has(n.id);
+            const bridges = bridgesByTarget.get(n.id) || [];
+            addCellItem(itemCol.get(n.id) || 0, {
+              id: n.id,
+              kind: "node",
+              node: n,
+              isGhost,
+              inFrontierBand: false,
+              bridges,
+              width: COL_W,
+              height: cardHeightForNode(n, isGhost, bridges.length),
+            });
+          }
+        }
+      }
+
+      for (const n of fNodes) {
+        const bridges = bridgesByTarget.get(n.id) || [];
+        addCellItem(itemCol.get(n.id) ?? frontierCol, {
+          id: n.id,
+          kind: "node",
+          node: n,
+          isGhost: false,
+          inFrontierBand: frontierBandIds.has(n.id),
+          bridges,
+          width: COL_W,
+          height: cardHeightForNode(n, false, bridges.length),
+        });
+      }
+
+      // Check whether this lane has any same-lane skip-column wires (if so, reserve a clean 20px bottom wire channel).
+      let hasSkipChannel = false;
+      for (const w of wireMap.values()) {
+        if (w.sourceDir === d.id && w.targetDir === d.id) {
+          const sc = itemCol.get(w.source);
+          const tc = itemCol.get(w.target);
+          if (sc !== undefined && tc !== undefined && tc - sc > 1) {
+            hasSkipChannel = true;
+            break;
+          }
+        }
+      }
+
+      // Order items within each column to minimize crossings (push nodes linked to skip-channel history near bottom).
+      let maxCellH = 92;
+      for (const [col, items] of cells.entries()) {
+        items.sort((a, b) => {
+          const aHasSkip = [...wireMap.values()].some(
+            (w) => w.target === a.id && w.sourceDir === d.id && (itemCol.get(w.source) ?? col) < col - 1
+          );
+          const bHasSkip = [...wireMap.values()].some(
+            (w) => w.target === b.id && w.sourceDir === d.id && (itemCol.get(w.source) ?? col) < col - 1
+          );
+          if (aHasSkip !== bHasSkip) return aHasSkip ? 1 : -1;
+          return a.id.localeCompare(b.id);
+        });
+        const totalH = items.reduce((acc, it) => acc + it.height, 0) + Math.max(0, items.length - 1) * CELL_GAP_Y;
+        maxCellH = Math.max(maxCellH, totalH);
+      }
+
+      const bodyTop = curY + LANE_HEADER_H + LANE_PAD_TOP;
+      const laneH = LANE_HEADER_H + LANE_PAD_TOP + maxCellH + LANE_PAD_BOTTOM + (hasSkipChannel ? 18 : 0);
+      const laneBottom = curY + laneH;
+
+      placedLanes.push({
+        id: d.id,
+        dir: d,
+        x: laneLeft,
+        y: curY,
+        width: laneWidth,
+        height: laneH,
+        isCompact: false,
+        isHistCollapsed,
+        histIds: hNodes.map((n) => n.id),
+        frontierStats: dirFrontierStats.get(d.id) || null,
+        channelY: laneBottom - 10,
+      });
+
+      // Vertically center single-item cells within maxCellH for balanced alignment.
+      for (const [col, items] of cells.entries()) {
+        const stackH = items.reduce((acc, it) => acc + it.height, 0) + Math.max(0, items.length - 1) * CELL_GAP_Y;
+        let iy = bodyTop + Math.max(0, (maxCellH - stackH) / 2);
+        const ix = colX[col];
+        for (const it of items) {
+          placedNodes.set(it.id, { ...it, x: ix, y: iy, col, laneY: curY, laneBottom });
+          iy += it.height + CELL_GAP_Y;
+        }
+      }
+
+      curY += laneH + LANE_GAP_Y;
+    }
+
+    const totalWidth = Math.max(640, Math.ceil(laneLeft + laneWidth + PAD_RIGHT));
+    const totalHeight = Math.max(420, Math.ceil(curY - LANE_GAP_Y + PAD_BOTTOM));
+
+    const allEdgesList = [...wireMap.values(), ...bridgeMap.values()];
+    const edgeMetaById = new Map(allEdgesList.map((e) => [e.id, e]));
+
+    return {
+      isSwimlane: true,
+      width: totalWidth,
+      height: totalHeight,
+      lanes: placedLanes,
+      placedNodes,
+      wires: [...wireMap.values()],
+      bridges: [...bridgeMap.values()],
+      edgeMetaById,
+      edgesList: allEdgesList,
+      visibleNodeCount: allNodes.length,
+      frontierColX: frontierIds.size > 0 && frontierCol < colX.length ? colX[frontierCol] : null,
+      colW: COL_W,
+      colGap: COL_GAP,
+    };
+  }
+
+  function buildFoldedMacroElkGraph(readyRunIds) {
+    const data = expState.data;
+    const nodeMap = getNodeMap();
+    const visibleNodes = data.nodes.filter(nodePassesFilter);
+    const visibleIds = new Set(visibleNodes.map((n) => n.id));
+    const dirFrontierStats = new Map();
+    const membersByDir = new Map();
+    for (const n of visibleNodes) {
+      if (!membersByDir.has(n.direction)) membersByDir.set(n.direction, []);
+      membersByDir.get(n.direction).push(n);
+      if (isFrontierNode(n, readyRunIds)) {
+        if (!dirFrontierStats.has(n.direction)) dirFrontierStats.set(n.direction, { ready: 0, running: 0, planned: 0 });
+        const st = dirFrontierStats.get(n.direction);
+        if (readyRunIds.has(n.id)) st.ready += 1;
+        else if (n.status === "running") st.running += 1;
+        else st.planned += 1;
+      }
+    }
+
+    const children = [];
+    for (const d of data.directions) {
+      const members = membersByDir.get(d.id) || [];
+      if (!members.length) continue;
+      children.push({
+        id: d.id,
+        width: 272,
+        height: 86,
+        _kind: "direction-collapsed",
+        _dir: d,
+        _memberIds: members.map((m) => m.id),
+        _frontierStats: dirFrontierStats.get(d.id) || null,
+      });
+    }
 
     const dedupEdges = new Map();
     for (const e of data.research_edges) {
-      if (!allIds.has(e.source) || !allIds.has(e.target)) continue;
-      const src = mapEndpoint(e.source);
-      const tgt = mapEndpoint(e.target);
+      if (!visibleIds.has(e.source) || !visibleIds.has(e.target)) continue;
+      const src = nodeMap.get(e.source)?.direction;
+      const tgt = nodeMap.get(e.target)?.direction;
       if (!src || !tgt || src === tgt) continue;
-      const isMeta = collapsedSet.has(src) || collapsedSet.has(tgt);
-      const key = isMeta ? `${src}->${tgt}` : `${src}->${tgt}:${e.rel}`;
+      const key = `${src}->${tgt}`;
       if (!dedupEdges.has(key)) {
         dedupEdges.set(key, {
-          id: isMeta ? `meta-${src}-${tgt}` : e.id,
+          id: `meta-${src}-${tgt}`,
           sources: [src],
           targets: [tgt],
           source: src,
@@ -612,7 +1095,7 @@
           note: e.note,
           condition: e.condition,
           count: 1,
-          isMeta,
+          isMeta: true,
           originalEdges: [e],
         });
       } else {
@@ -624,19 +1107,20 @@
 
     const edges = [...dedupEdges.values()];
     return {
+      isSwimlane: false,
       elkGraph: {
         id: "root",
         layoutOptions: {
           "elk.algorithm": "layered",
           "elk.direction": "RIGHT",
           "elk.edgeRouting": "ORTHOGONAL",
-          "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+          "elk.layered.layering.strategy": "LONGEST_PATH_SOURCE",
           "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
           "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
           "elk.spacing.nodeNode": "28",
           "elk.spacing.edgeEdge": "12",
-          "elk.spacing.edgeNode": "18",
-          "elk.layered.spacing.nodeNodeBetweenLayers": "76",
+          "elk.spacing.edgeNode": "16",
+          "elk.layered.spacing.nodeNodeBetweenLayers": "72",
           "elk.padding": "[top=26,left=20,bottom=20,right=20]",
         },
         children,
@@ -644,8 +1128,15 @@
       },
       edgeMetaById: new Map(edges.map((e) => [e.id, e])),
       edgesList: edges,
-      visibleNodeCount: allNodes.length,
+      visibleNodeCount: visibleNodes.length,
     };
+  }
+
+  function buildResearchElkGraph(readyRunIds) {
+    if (expState.foldMode === "folded") {
+      return buildFoldedMacroElkGraph(readyRunIds);
+    }
+    return buildSwimlaneResearchLayout(readyRunIds);
   }
 
   function buildGenealogyElkGraph() {
@@ -761,15 +1252,25 @@
     return bestMid;
   }
 
-  function renderNodeCardHtml(node, isGhost, isGenealogy, readyRunIds) {
+  function formatBridgeChipLabel(b) {
+    const uniqSources = [...new Set((b.originalEdges || []).map((e) => e.source))];
+    if (uniqSources.length === 1) {
+      return `⇠ ${b.sourceDir}:${uniqSources[0]}`;
+    }
+    return `⇠ ${b.sourceDir}:${uniqSources[0]}+${uniqSources.length - 1}`;
+  }
+
+  function renderNodeCardHtml(node, isGhost, isGenealogy, readyRunIds, showDirTag = false, bridges = []) {
     const isSelected = expState.selection?.type === "node" && expState.selection.id === node.id;
     const isDimmed = expState.coneIds && !expState.coneIds.has(node.id);
+    const isRunning = node.status === "running";
     const isPlanned = node.status === "planned" || node.status === "conditional";
     const isReadyRun = readyRunIds.has(node.id);
     const classes = [
       "exp-node",
       `ep-${node.epistemic}`,
       `kind-${node.kind}`,
+      isRunning ? "is-running" : "",
       isPlanned ? "is-planned" : "",
       isReadyRun ? "is-ready-run" : "",
       isGhost ? "is-ghost" : "",
@@ -780,7 +1281,13 @@
       .filter(Boolean)
       .join(" ");
 
-    const statusGlyph = isReadyRun ? "▶" : isPlanned ? "○" : "●";
+    const statusGlyph = isRunning ? "◉" : isReadyRun ? "▶" : isPlanned ? "○" : "●";
+    const dirObj = showDirTag ? getDirMap().get(node.direction) : null;
+    const dirPill = showDirTag
+      ? `<button class="exp-node-dir-pill mono" data-jump-dir="${esc(node.direction)}" type="button" title="${esc(
+          dirObj ? `${dirObj.id}: ${dirObj.title}` : node.direction
+        )}">${esc(node.direction)}</button>`
+      : "";
     const aliasChip = node.aliases?.length
       ? `<span class="exp-alias mono">${esc(node.aliases[0])}</span>`
       : "";
@@ -823,33 +1330,51 @@
             .join("")
         : gateCond
           ? `<div class="exp-node-gate" title="if ${esc(gateCond)}">Gate: ${esc(gateCond)}</div>`
-          : `<span class="subtle-note">${esc(isReadyRun ? "ready to run" : node.status)}</span>`;
+          : `<span class="subtle-note">${esc(isRunning ? "running now" : isReadyRun ? "ready to run" : node.status)}</span>`;
 
-    const verdictTag = isReadyRun
-      ? `<span class="exp-ep-pill ep-ready" title="All upstream dependencies are completed — ready to execute">READY</span>`
-      : node.epistemic === "conditional_kill"
-        ? `<span class="exp-ep-pill ep-conditional_kill">REVIVABLE</span>`
-        : node.epistemic === "confounded"
-          ? `<span class="exp-ep-pill ep-confounded">CONFOUNDED</span>`
-          : node.epistemic === "falsified"
-            ? `<span class="exp-ep-pill ep-falsified">FALSIFIED</span>`
-            : isGenealogy && node.model_lineage
-              ? `<span class="exp-ep-pill ep-open mono">${esc(node.model_lineage.relation.toUpperCase())}</span>`
-              : `<span class="exp-kind-pill mono">${esc(node.kind.toUpperCase())}</span>`;
+    const bridgesHtml =
+      bridges && bridges.length
+        ? `<div class="exp-node-bridges">${bridges
+            .map((b) => {
+              const tip = (b.originalEdges || [])
+                .map((oe) => `${oe.source} (${b.sourceDir}) [${oe.rel}]${oe.note ? `: ${oe.note}` : ""}`)
+                .join("\n");
+              return `<button class="exp-bridge-chip mono" data-bridge-id="${esc(b.id)}" data-bridge-src="${esc(b.source)}" type="button" title="${esc(
+                `${tip}\nHover to trace bridge · Click to inspect`
+              )}">${esc(formatBridgeChipLabel(b))}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+
+    const verdictTag = isRunning
+      ? `<span class="exp-ep-pill ep-running" title="Experiment is currently running">RUNNING</span>`
+      : isReadyRun
+        ? `<span class="exp-ep-pill ep-ready" title="All upstream dependencies are completed — ready to execute">READY</span>`
+        : node.epistemic === "conditional_kill"
+          ? `<span class="exp-ep-pill ep-conditional_kill">REVIVABLE</span>`
+          : node.epistemic === "confounded"
+            ? `<span class="exp-ep-pill ep-confounded">CONFOUNDED</span>`
+            : node.epistemic === "falsified"
+              ? `<span class="exp-ep-pill ep-falsified">FALSIFIED</span>`
+              : isGenealogy && node.model_lineage
+                ? `<span class="exp-ep-pill ep-open mono">${esc(node.model_lineage.relation.toUpperCase())}</span>`
+                : `<span class="exp-kind-pill mono">${esc(node.kind.toUpperCase())}</span>`;
 
     return `
       <div class="${classes}" data-node-id="${esc(node.id)}">
         <div class="exp-node-head">
           <span class="exp-node-id-group mono">
-            <span class="exp-status-dot ${isReadyRun ? "ep-ready" : `ep-${esc(node.epistemic)}`}">${statusGlyph}</span>
+            <span class="exp-status-dot ${isRunning ? "ep-running" : isReadyRun ? "ep-ready" : `ep-${esc(node.epistemic)}`}">${statusGlyph}</span>
             <strong>${esc(node.id)}</strong>
             ${star}
+            ${dirPill}
             ${aliasChip}
           </span>
           ${verdictTag}
         </div>
         <div class="exp-node-title" title="${esc(node.title)}">${esc(node.title)}</div>
         <div class="exp-node-metrics">${metricsHtml}</div>
+        ${bridgesHtml}
       </div>`;
   }
 
@@ -859,25 +1384,18 @@
     if (!data?.available) return collapsed;
 
     const readyIds = getReadyRunIds();
-    const activeDirs = new Set();
-    for (const n of data.nodes) {
-      if (
-        readyIds.has(n.id) ||
-        n.status === "running" ||
-        n.status === "planned" ||
-        n.status === "conditional"
-      ) {
-        activeDirs.add(n.direction);
-      }
+    const hasVisibleFrontier = data.nodes.some((n) => nodePassesFilter(n) && isFrontierNode(n, readyIds));
+    if (hasVisibleFrontier) {
+      // Collapse all completed direction histories on the left while Active Frontier nodes stay expanded & aligned on the right.
+      for (const d of data.directions) collapsed.add(d.id);
+      return collapsed;
     }
-    // Fallback if no planned/ready/running directions exist: keep the active-base frontier direction open.
-    if (!activeDirs.size) {
-      const bestId = data.frontiers?.active_base?.best_node_id;
-      const bestNode = bestId ? getNodeMap().get(bestId) : null;
-      if (bestNode) activeDirs.add(bestNode.direction);
-    }
+
+    // Fallback if no planned/ready/running nodes are visible: keep the active-base frontier direction open.
+    const bestId = data.frontiers?.active_base?.best_node_id;
+    const bestNode = bestId ? getNodeMap().get(bestId) : null;
     for (const d of data.directions) {
-      if (!activeDirs.has(d.id)) collapsed.add(d.id);
+      if (!bestNode || d.id !== bestNode.direction) collapsed.add(d.id);
     }
     return collapsed;
   }
@@ -898,7 +1416,7 @@
       custom: "Default",
     };
     btn.textContent = labels[expState.foldMode] || "Default";
-    btn.title = `Directions: ${labels[expState.foldMode]} (click for ${nextHint[expState.foldMode]}). Default collapses completed directions upstream of the ready frontier.`;
+    btn.title = `Directions: ${labels[expState.foldMode]} (click for ${nextHint[expState.foldMode]}). Default folds completed history left of the Ready Frontier and aligns all Ready/Running tasks.`;
   }
 
   function applyFoldMode(mode, rerender = true) {
@@ -921,7 +1439,16 @@
     applyFoldMode(order[expState.foldMode] || "default", true);
   }
 
-  function renderDirectionHtml(dir, isCollapsed) {
+  function renderFrontierStatBadges(stats) {
+    if (!stats) return "";
+    const parts = [];
+    if (stats.running > 0) parts.push(`<span class="exp-dir-fbadge is-running">◉ ${stats.running} run</span>`);
+    if (stats.ready > 0) parts.push(`<span class="exp-dir-fbadge is-ready">▶ ${stats.ready} ready</span>`);
+    if (stats.planned > 0) parts.push(`<span class="exp-dir-fbadge is-planned">+${stats.planned} plan</span>`);
+    return parts.join("");
+  }
+
+  function renderDirectionHtml(dir, isCollapsed, frontierStats = null, isDimmed = false) {
     const isSelected = expState.selection?.type === "direction" && expState.selection.id === dir.id;
     const activeFrontierId = expState.data?.frontiers?.active_base?.best_node_id;
     const holdsActiveFrontier = Boolean(activeFrontierId && dir.frontier_node_id === activeFrontierId);
@@ -939,19 +1466,20 @@
       ? `${holdsActiveFrontier ? "★ " : ""}${dir.frontier_node_id} (${(dir.frontier_score * 100).toFixed(1)}%)`
       : `${dir.completed_count}/${dir.node_count} done`;
     const firstDoc = dir.docs?.[0] || "";
+    const fBadges = renderFrontierStatBadges(frontierStats);
 
     if (isCollapsed) {
       return `
-        <div class="exp-dir-collapsed ${isSelected ? "is-selected" : ""} ${holdsActiveFrontier ? "has-frontier" : ""} ${dir.scope_matches_active ? "" : "is-other-scope"}" data-dir-id="${esc(dir.id)}">
+        <div class="exp-dir-collapsed ${isSelected ? "is-selected" : ""} ${holdsActiveFrontier ? "has-frontier" : ""} ${isDimmed ? "is-dimmed" : ""} ${dir.scope_matches_active ? "" : "is-other-scope"}" data-dir-id="${esc(dir.id)}">
           <div class="exp-dir-head">
-            <button class="exp-fold-btn mono" data-toggle-dir="${esc(dir.id)}" type="button" title="Expand ${esc(dir.id)}">▸</button>
+            <button class="exp-fold-btn mono" data-toggle-dir="${esc(dir.id)}" type="button" title="Expand ${esc(dir.id)} history">▸</button>
             <span class="exp-dir-id mono">${esc(dir.id)}</span>
             <span class="exp-dir-title" title="${esc(dir.title)}">${esc(dir.title)}</span>
           </div>
           <div class="exp-dir-collapsed-meta mono">
             <span>${esc(frontierStr)}</span>
-            <span>· ${dir.insights.length} insights</span>
-            ${capStr ? `<span>· ${esc(capStr)}</span>` : ""}
+            ${fBadges || `<span>· ${dir.insights.length} ins</span>`}
+            ${!fBadges && capStr ? `<span>· ${esc(capStr)}</span>` : ""}
           </div>
         </div>`;
     }
@@ -963,6 +1491,7 @@
           <span class="exp-dir-id mono">${esc(dir.id)}</span>
           <span class="exp-dir-title" title="${esc(dir.title)}">${esc(dir.title)}</span>
           <span class="exp-dir-meta mono">
+            ${fBadges}
             ${capStr ? `<span class="exp-dir-tag">${esc(capStr)}</span>` : ""}
             ${rescueTag}
             <button class="exp-dir-btn" data-inspect-dir="${esc(dir.id)}" type="button" title="Inspect direction & insights">
@@ -978,11 +1507,433 @@
       </div>`;
   }
 
+  function renderSwimlaneBandHtml(lane) {
+    const dir = lane.dir;
+    const isSelected = expState.selection?.type === "direction" && expState.selection.id === dir.id;
+    const activeFrontierId = expState.data?.frontiers?.active_base?.best_node_id;
+    const holdsActiveFrontier = Boolean(activeFrontierId && dir.frontier_node_id === activeFrontierId);
+    const capStr =
+      dir.budget_cap_usd !== null && dir.budget_cap_usd !== undefined
+        ? `$${dir.spend_usd.toFixed(1)}/$${dir.budget_cap_usd.toFixed(0)}`
+        : dir.spend_usd > 0
+          ? `$${dir.spend_usd.toFixed(1)}`
+          : "";
+    const rescueTag =
+      dir.rescue_count > 0
+        ? `<span class="exp-rescue-pill" title="Human rescue override count on this direction">⚠ ${dir.rescue_count}</span>`
+        : "";
+    const frontierStr = dir.frontier_node_id
+      ? `${holdsActiveFrontier ? "★ " : ""}${dir.frontier_node_id} (${(dir.frontier_score * 100).toFixed(1)}%)`
+      : `${dir.completed_count}/${dir.node_count} done`;
+    const firstDoc = dir.docs?.[0] || "";
+    const fBadges = renderFrontierStatBadges(lane.frontierStats);
+    const foldGlyph = lane.isHistCollapsed ? "▸" : "▾";
+    const foldTitle = lane.isHistCollapsed
+      ? `Expand ${dir.id} completed history (${lane.histIds.length})`
+      : `Collapse ${dir.id} completed history`;
+    const isDimmed =
+      lane.isCompact && Boolean(expState.coneIds && !lane.histIds.some((id) => expState.coneIds.has(id)));
+
+    return `
+      <div class="exp-lane ${lane.isCompact ? "is-compact" : ""} ${holdsActiveFrontier ? "has-frontier" : ""} ${isSelected ? "is-selected" : ""} ${isDimmed ? "is-dimmed" : ""} ${dir.scope_matches_active ? "" : "is-other-scope"}" data-dir-id="${esc(dir.id)}" data-hist-anchor="hist:${esc(dir.id)}">
+        <div class="exp-lane-head">
+          <button class="exp-fold-btn mono" data-toggle-dir="${esc(dir.id)}" type="button" title="${esc(foldTitle)}">${foldGlyph}</button>
+          <span class="exp-dir-id mono">${esc(dir.id)}</span>
+          <span class="exp-dir-title" title="${esc(dir.title)}">${esc(dir.title)}</span>
+          <span class="exp-dir-meta mono">
+            <span class="exp-lane-stat">${esc(frontierStr)}</span>
+            ${fBadges}
+            ${capStr ? `<span class="exp-dir-tag">${esc(capStr)}</span>` : ""}
+            ${rescueTag}
+            <button class="exp-dir-btn" data-inspect-dir="${esc(dir.id)}" type="button" title="Inspect direction & insights">
+              Insights (${dir.insights.length})
+            </button>
+            ${
+              firstDoc
+                ? `<button class="exp-dir-btn" data-open-doc="${esc(firstDoc)}" type="button" title="Open ${esc(firstDoc)}">Doc ↗</button>`
+                : ""
+            }
+          </span>
+        </div>
+      </div>`;
+  }
+
+  function renderCollapsedHistoryCardHtml(item) {
+    const dir = item.dir;
+    const isSelected = expState.selection?.type === "direction" && expState.selection.id === dir.id;
+    const activeFrontierId = expState.data?.frontiers?.active_base?.best_node_id;
+    const holdsActiveFrontier = Boolean(activeFrontierId && dir.frontier_node_id === activeFrontierId);
+    const isDimmed = Boolean(expState.coneIds && !(item.memberIds || []).some((id) => expState.coneIds.has(id)));
+    const count = (item.memberIds || []).length;
+    const bestStr = dir.frontier_node_id
+      ? `${holdsActiveFrontier ? "★ " : ""}${dir.frontier_node_id} (${(dir.frontier_score * 100).toFixed(1)}%)`
+      : count === 1
+        ? getNodeMap().get(item.memberIds[0])?.title || `${count} completed`
+        : `${count} completed`;
+    const sampleIds = (item.memberIds || []).slice(0, 4).join(" · ");
+    const more = (item.memberIds || []).length > 4 ? ` +${item.memberIds.length - 4}` : "";
+
+    return `
+      <div class="exp-hist-card ${holdsActiveFrontier ? "has-frontier" : ""} ${isSelected ? "is-selected" : ""} ${isDimmed ? "is-dimmed" : ""}" data-hist-card="${esc(dir.id)}" data-hist-anchor="hist:${esc(dir.id)}" title="Click ▸ to expand ${count} completed experiment(s) in ${esc(dir.id)}">
+        <div class="exp-hist-head mono">
+          <button class="exp-fold-btn mono" data-toggle-dir="${esc(dir.id)}" type="button" title="Expand ${esc(dir.id)} history">▸</button>
+          <span class="exp-hist-count">${count} completed</span>
+          <span class="exp-hist-ins">${dir.insights.length} ins</span>
+        </div>
+        <div class="exp-hist-best" title="${esc(bestStr)}">${esc(bestStr)}</div>
+        <div class="exp-hist-ids mono">${esc(sampleIds + more)}</div>
+      </div>`;
+  }
+
+  function roundedPointsPath(pts, radius = 8) {
+    if (!pts || pts.length < 2) return "";
+    let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      const next = pts[i + 1];
+      const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+      const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+      const rad = Math.min(radius, d1 / 2, d2 / 2);
+      if (rad < 1) {
+        d += ` L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)}`;
+        continue;
+      }
+      const p1x = curr.x - ((curr.x - prev.x) / d1) * rad;
+      const p1y = curr.y - ((curr.y - prev.y) / d1) * rad;
+      const p2x = curr.x + ((next.x - curr.x) / d2) * rad;
+      const p2y = curr.y + ((next.y - curr.y) / d2) * rad;
+      d += ` L ${p1x.toFixed(1)} ${p1y.toFixed(1)} Q ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} ${p2x.toFixed(1)} ${p2y.toFixed(1)}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+    return d;
+  }
+
+  function routeSwimlaneWire(wire, srcBox, tgtBox, laneMap, gutterIdx) {
+    const sx = srcBox.x + srcBox.width;
+    const sy = srcBox.y + srcBox.height / 2;
+    const tx = tgtBox.x;
+    const ty = tgtBox.y + tgtBox.height / 2;
+    const sameLane = wire.sourceDir === wire.targetDir;
+    const colSpan = (tgtBox.col ?? 1) - (srcBox.col ?? 0);
+
+    // 1. Same lane, adjacent column: clean horizontal cubic S-curve.
+    if (sameLane && colSpan <= 1) {
+      const mx = (sx + tx) / 2;
+      return {
+        d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${mx.toFixed(1)} ${sy.toFixed(1)}, ${mx.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+        mid: { x: mx, y: (sy + ty) / 2 },
+      };
+    }
+
+    // 2. Same lane, skipping intermediate columns: route cleanly along the reserved bottom lane channel!
+    if (sameLane && colSpan > 1) {
+      const lane = laneMap.get(wire.sourceDir);
+      const chY = lane?.channelY ?? Math.max(srcBox.y + srcBox.height, tgtBox.y + tgtBox.height) + 12;
+      const pts = [
+        { x: sx, y: sy },
+        { x: sx + 14, y: sy },
+        { x: sx + 14, y: chY },
+        { x: tx - 18, y: chY },
+        { x: tx - 18, y: ty },
+        { x: tx, y: ty },
+      ];
+      return {
+        d: roundedPointsPath(pts, 7),
+        mid: { x: (sx + tx) / 2, y: chY },
+      };
+    }
+
+    // 3. Cross-lane primary wire:
+    //    - Adjacent column (colSpan <= 1): route cleanly down the center of the open inter-column gutter (clear of the Ready Frontier line).
+    //    - Multi-column skip (colSpan > 1): exit into src's right gutter, glide through the open inter-lane gap (0 card intersections!),
+    //      then turn cleanly into tgt's left gutter!
+    const stagger = ((gutterIdx % 5) - 2) * 4;
+    if (colSpan <= 1) {
+      const gx = (sx + tx) / 2 + stagger;
+      const pts = [
+        { x: sx, y: sy },
+        { x: gx, y: sy },
+        { x: gx, y: ty },
+        { x: tx, y: ty },
+      ];
+      return {
+        d: roundedPointsPath(pts, 8),
+        mid: { x: gx, y: (sy + ty) / 2 },
+      };
+    }
+
+    const srcGutterX = sx + 22 + stagger;
+    const tgtGutterX = tx - 22 + stagger;
+    const tgtLane = laneMap.get(wire.targetDir);
+    const movingDown = ty > sy;
+    const railY = tgtLane
+      ? movingDown
+        ? tgtLane.y - 6
+        : tgtLane.y + tgtLane.height + 6
+      : (sy + ty) / 2;
+    const pts = [
+      { x: sx, y: sy },
+      { x: srcGutterX, y: sy },
+      { x: srcGutterX, y: railY },
+      { x: tgtGutterX, y: railY },
+      { x: tgtGutterX, y: ty },
+      { x: tx, y: ty },
+    ];
+    return {
+      d: roundedPointsPath(pts, 7),
+      mid: { x: tgtGutterX, y: (railY + ty) / 2 },
+    };
+  }
+
+  function routeBridgeArc(srcBox, tgtBox) {
+    const sx = srcBox.x + srcBox.width;
+    const sy = srcBox.y + srcBox.height / 2;
+    const tx = tgtBox.x + 12;
+    const ty = tgtBox.y + tgtBox.height - 10;
+    const dx = Math.max(48, Math.abs(tx - sx) * 0.42);
+    const c1x = sx + dx;
+    const c2x = tx - dx;
+    return `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${sy.toFixed(1)}, ${c2x.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+  }
+
+  function syncActiveBridgeArcs(hoveredBridgeId = null) {
+    const labelSvg = $("exp-edge-labels-svg");
+    if (!labelSvg) return;
+    const sel = expState.selection;
+    const coneEdgeIds = expState.coneEdgeIds;
+
+    labelSvg.querySelectorAll(".exp-bridge-arc-group").forEach((g) => {
+      const bid = g.dataset.bridgeArcId;
+      const src = g.dataset.bridgeSrc;
+      const tgt = g.dataset.bridgeTgt;
+      const origIds = (g.dataset.origEdges || "").split(",").filter(Boolean);
+      const inCone = Boolean(coneEdgeIds && origIds.some((oid) => coneEdgeIds.has(oid)));
+      const matchesSel =
+        (sel?.type === "edge" && sel.id === bid) ||
+        (sel?.type === "node" && (sel.id === tgt || sel.id === src || origIds.some((oid) => oid.startsWith(`${sel.id}->`))));
+      const isHovered = Boolean(hoveredBridgeId && bid === hoveredBridgeId);
+      const active = isHovered || matchesSel || inCone;
+      g.classList.toggle("is-visible", active);
+      g.classList.toggle("is-hovered", isHovered);
+    });
+
+    const layer = $("exp-nodes-layer");
+    if (layer) {
+      layer.querySelectorAll(".is-bridge-target-hl").forEach((el) => el.classList.remove("is-bridge-target-hl"));
+      if (hoveredBridgeId) {
+        const arc = labelSvg.querySelector(`[data-bridge-arc-id="${CSS.escape(hoveredBridgeId)}"]`);
+        const srcId = arc?.dataset.bridgeSrc;
+        if (srcId) {
+          const el =
+            layer.querySelector(`[data-node-id="${CSS.escape(srcId)}"]`) ||
+            layer.querySelector(`[data-hist-anchor="${CSS.escape(srcId)}"]`);
+          if (el) el.classList.add("is-bridge-target-hl");
+        }
+      }
+    }
+  }
+
+  function renderSwimlaneCanvas(built, readyRunIds) {
+    const { width, height, lanes, placedNodes, wires, bridges } = built;
+    expState.graphBounds = { width, height };
+    expState.nodePositions = new Map();
+
+    const laneMap = new Map(lanes.map((l) => [l.id, l]));
+    const dirElements = [];
+    const nodeElements = [];
+    const frontierBandBoxes = [];
+    let frontierHasReady = false;
+
+    for (const lane of lanes) {
+      expState.nodePositions.set(lane.id, { x: lane.x, y: lane.y, width: lane.width, height: lane.height });
+      dirElements.push(
+        `<div class="exp-abs" style="left:${lane.x}px;top:${lane.y}px;width:${lane.width}px;height:${lane.height}px;z-index:1;">${renderSwimlaneBandHtml(
+          lane
+        )}</div>`
+      );
+    }
+
+    for (const item of placedNodes.values()) {
+      expState.nodePositions.set(item.id, { x: item.x, y: item.y, width: item.width, height: item.height });
+      if (item.kind === "hist-compact-anchor") continue;
+      if (item.kind === "hist-card") {
+        nodeElements.push(
+          `<div class="exp-abs" style="left:${item.x}px;top:${item.y}px;width:${item.width}px;height:${item.height}px;z-index:3;">${renderCollapsedHistoryCardHtml(
+            item
+          )}</div>`
+        );
+      } else if (item.kind === "node") {
+        if (item.inFrontierBand) {
+          frontierBandBoxes.push({ x: item.x, y: item.y, width: item.width, height: item.height });
+          if (readyRunIds.has(item.id)) frontierHasReady = true;
+        }
+        nodeElements.push(
+          `<div class="exp-abs" style="left:${item.x}px;top:${item.y}px;width:${item.width}px;height:${item.height}px;z-index:3;">${renderNodeCardHtml(
+            item.node,
+            item.isGhost,
+            false,
+            readyRunIds,
+            false,
+            item.bridges || []
+          )}</div>`
+        );
+      }
+    }
+
+    const svg = $("exp-edges-svg");
+    const labelSvg = $("exp-edge-labels-svg");
+    for (const s of [svg, labelSvg]) {
+      s.setAttribute("width", String(width));
+      s.setAttribute("height", String(height));
+      s.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    }
+
+    const defs = `
+      <defs>
+        <marker id="arr-default" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--ink-faint)"/>
+        </marker>
+        <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)"/>
+        </marker>
+        <marker id="arr-info" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--info)"/>
+        </marker>
+        <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--warn)"/>
+        </marker>
+      </defs>`;
+
+    const edgeSvgParts = [defs];
+    const labelSvgParts = [
+      `<defs><marker id="arr-bridge" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--info)"/></marker></defs>`,
+    ];
+
+    // Full-height ▼ READY FRONTIER column band + vertical dashed divider line!
+    if (built.frontierColX !== null && frontierBandBoxes.length > 0) {
+      const lineX = built.frontierColX - 14;
+      const bandW = built.colW + 28;
+      const guideLabel = frontierHasReady ? "▼ READY FRONTIER" : "▼ ACTIVE FRONTIER";
+      const flagW = frontierHasReady ? 120 : 124;
+      edgeSvgParts.push(
+        `<rect class="exp-ready-guide-band" x="${lineX.toFixed(1)}" y="24" width="${bandW.toFixed(1)}" height="${Math.max(80, height - 34).toFixed(1)}" rx="6" />` +
+          `<line class="exp-ready-guide-line" x1="${lineX.toFixed(1)}" y1="24" x2="${lineX.toFixed(1)}" y2="${(height - 10).toFixed(1)}" />`
+      );
+      labelSvgParts.push(
+        `<g class="exp-ready-guide-flag">` +
+          `<rect x="${(lineX - flagW / 2).toFixed(1)}" y="3" width="${flagW}" height="20" rx="4" />` +
+          `<text class="mono" x="${lineX.toFixed(1)}" y="16.5" text-anchor="middle">${guideLabel}</text>` +
+          `</g>`
+      );
+    }
+
+    // Primary backbone wires
+    let crossIdx = 0;
+    for (const meta of wires) {
+      const srcBox = placedNodes.get(meta.source);
+      const tgtBox = placedNodes.get(meta.target);
+      if (!srcBox || !tgtBox) continue;
+      const isCross = meta.sourceDir !== meta.targetDir;
+      const routed = routeSwimlaneWire(meta, srcBox, tgtBox, laneMap, isCross ? crossIdx++ : 0);
+
+      const isSelected = expState.selection?.type === "edge" && expState.selection.id === meta.id;
+      const isDimmed =
+        expState.coneEdgeIds &&
+        !expState.coneEdgeIds.has(meta.id) &&
+        !(meta.originalEdges || []).some((oe) => expState.coneEdgeIds.has(oe.id));
+
+      let marker = "url(#arr-default)";
+      if (meta.rel === "reuses" || meta.rel === "merges" || meta.rel === "merge" || meta.rel === "slerp") {
+        marker = "url(#arr-accent)";
+      } else if (meta.rel === "transfers_method" || meta.rel === "transplant" || meta.rel === "fixes_confound") {
+        marker = "url(#arr-info)";
+      } else if (meta.rel === "triggers_if") {
+        marker = "url(#arr-warn)";
+      }
+
+      const cls = [
+        "exp-edge-path",
+        `rel-${meta.rel}`,
+        meta.isMeta ? "is-meta" : "",
+        isSelected ? "is-selected" : "",
+        isDimmed ? "is-dimmed" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      edgeSvgParts.push(
+        `<g class="exp-edge-group ${isDimmed ? "is-dimmed" : ""}" data-edge-id="${esc(meta.id)}">` +
+          `<path class="exp-edge-hit" d="${routed.d}" />` +
+          `<path class="${cls}" d="${routed.d}" marker-end="${marker}" />` +
+          `</g>`
+      );
+
+      const badgeText =
+        meta.rel === "triggers_if"
+          ? "if"
+          : meta.rel === "transfers_method"
+            ? "transfer"
+            : meta.isMeta && meta.count > 1
+              ? `×${meta.count}`
+              : "";
+      if (badgeText) {
+        const mid = routed.mid;
+        const w = Math.max(22, badgeText.length * 6.2 + 10);
+        const tip = meta.condition ? `triggers_if: ${meta.condition}` : meta.note || meta.rel;
+        labelSvgParts.push(
+          `<g class="exp-edge-label-hit ${isDimmed ? "is-dimmed" : ""} ${meta.rel === "triggers_if" ? "is-gate" : ""}" data-edge-id="${esc(meta.id)}">` +
+            `<title>${esc(tip)}</title>` +
+            `<rect class="exp-edge-pill-bg" x="${(mid.x - w / 2).toFixed(1)}" y="${(mid.y - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="3"/>` +
+            `<text class="exp-edge-pill-txt mono" x="${mid.x.toFixed(1)}" y="${(mid.y + 3.5).toFixed(1)}" text-anchor="middle">${esc(badgeText)}</text>` +
+            `</g>`
+        );
+      }
+    }
+
+    // Secondary cross-lane Bridge arcs (hidden until chip hover, node selection, bridge click, or causal cone!)
+    for (const b of bridges) {
+      const srcBox = placedNodes.get(b.source);
+      const tgtBox = placedNodes.get(b.target);
+      if (!srcBox || !tgtBox) continue;
+      const d = routeBridgeArc(srcBox, tgtBox);
+      const origIds = (b.originalEdges || []).map((oe) => oe.id).join(",");
+      labelSvgParts.push(
+        `<g class="exp-bridge-arc-group" data-bridge-arc-id="${esc(b.id)}" data-bridge-src="${esc(b.source)}" data-bridge-tgt="${esc(b.target)}" data-orig-edges="${esc(origIds)}" data-edge-id="${esc(b.id)}">` +
+          `<path class="exp-bridge-arc-glow" d="${d}" />` +
+          `<path class="exp-bridge-arc-path" d="${d}" marker-end="url(#arr-bridge)" />` +
+          `</g>`
+      );
+    }
+
+    svg.innerHTML = edgeSvgParts.join("");
+    labelSvg.innerHTML = labelSvgParts.join("");
+
+    const layer = $("exp-nodes-layer");
+    layer.style.width = `${width}px`;
+    layer.style.height = `${height}px`;
+    layer.innerHTML = dirElements.join("") + nodeElements.join("");
+
+    $("exp-canvas-meta").textContent = `${built.visibleNodeCount} nodes · ${wires.length} wires · ${bridges.length} bridges`;
+
+    wireCanvasInteractions(built.edgeMetaById, built.edgesList);
+    syncActiveBridgeArcs(null);
+    renderLegend(false);
+    applyCanvasTransform();
+  }
+
   async function renderGraphCanvas() {
     const seq = ++expState.layoutSeq;
     const isGenealogy = expState.view === "genealogy";
     const readyRunIds = getReadyRunIds();
-    const built = isGenealogy ? buildGenealogyElkGraph() : buildResearchElkGraph();
+    const built = isGenealogy ? buildGenealogyElkGraph() : buildResearchElkGraph(readyRunIds);
+
+    if (built.isSwimlane) {
+      renderSwimlaneCanvas(built, readyRunIds);
+      return;
+    }
+
     let laidOut;
     try {
       laidOut = await getElk().layout(built.elkGraph);
@@ -992,15 +1943,16 @@
     }
     if (seq !== expState.layoutSeq) return;
 
-    const width = Math.max(600, Math.ceil((laidOut.width || 800) + 40));
-    const height = Math.max(420, Math.ceil((laidOut.height || 500) + 40));
+    const width = Math.max(600, Math.ceil((laidOut.width || 800) + 36));
+    const height = Math.max(420, Math.ceil((laidOut.height || 500) + 36));
     expState.graphBounds = { width, height };
     expState.nodePositions = new Map();
 
     const containerOffsets = new Map([["root", { x: 0, y: 0 }]]);
     const dirElements = [];
     const nodeElements = [];
-    const visibleReadyXs = [];
+    const frontierBandBoxes = [];
+    let frontierHasReady = false;
 
     for (const child of laidOut.children || []) {
       const absX = child.x || 0;
@@ -1009,16 +1961,22 @@
       containerOffsets.set(child.id, { x: absX, y: absY });
 
       if (child._kind === "direction-collapsed") {
+        const memberIds = child._memberIds || [];
+        const isDirDimmed = Boolean(expState.coneIds && !memberIds.some((id) => expState.coneIds.has(id)));
         dirElements.push(
           `<div class="exp-abs" style="left:${absX}px;top:${absY}px;width:${child.width}px;height:${child.height}px;z-index:2;">${renderDirectionHtml(
             child._dir,
-            true
+            true,
+            child._frontierStats || null,
+            isDirDimmed
           )}</div>`
         );
       } else if (child._kind === "direction-expanded") {
         dirElements.push(
           `<div class="exp-abs" style="left:${absX}px;top:${absY}px;width:${child.width}px;height:${child.height}px;z-index:1;">${renderDirectionHtml(
             child._dir,
+            false,
+            child._frontierStats || null,
             false
           )}</div>`
         );
@@ -1026,24 +1984,32 @@
           const gx = absX + (grand.x || 0);
           const gy = absY + (grand.y || 0);
           expState.nodePositions.set(grand.id, { x: gx, y: gy, width: grand.width, height: grand.height });
-          if (readyRunIds.has(grand.id)) visibleReadyXs.push(gx);
+          if (grand._inFrontierBand || readyRunIds.has(grand.id)) {
+            frontierBandBoxes.push({ x: gx, y: gy, width: grand.width, height: grand.height });
+            if (readyRunIds.has(grand.id)) frontierHasReady = true;
+          }
           nodeElements.push(
             `<div class="exp-abs" style="left:${gx}px;top:${gy}px;width:${grand.width}px;height:${grand.height}px;z-index:3;">${renderNodeCardHtml(
               grand._node,
               grand._ghost,
               false,
-              readyRunIds
+              readyRunIds,
+              Boolean(grand._showDirTag)
             )}</div>`
           );
         }
       } else if (child._kind === "node") {
-        if (readyRunIds.has(child.id)) visibleReadyXs.push(absX);
+        if (child._inFrontierBand || (!isGenealogy && readyRunIds.has(child.id))) {
+          frontierBandBoxes.push({ x: absX, y: absY, width: child.width, height: child.height });
+          if (readyRunIds.has(child.id)) frontierHasReady = true;
+        }
         nodeElements.push(
           `<div class="exp-abs" style="left:${absX}px;top:${absY}px;width:${child.width}px;height:${child.height}px;z-index:3;">${renderNodeCardHtml(
             child._node,
             child._ghost,
             isGenealogy,
-            readyRunIds
+            readyRunIds,
+            Boolean(child._showDirTag)
           )}</div>`
         );
       }
@@ -1087,19 +2053,24 @@
     const edgeSvgParts = [defs];
     const labelSvgParts = [];
 
-    // Subtle vertical "Ready to Run" frontier guide line when ready nodes form a clean vertical band.
-    if (!isGenealogy && visibleReadyXs.length > 0) {
-      const minX = Math.min(...visibleReadyXs);
-      const maxX = Math.max(...visibleReadyXs);
+    // Vertical "Ready / Active Frontier" guide line + subtle column band framing Partition 1.
+    if (!isGenealogy && frontierBandBoxes.length > 0) {
+      const minX = Math.min(...frontierBandBoxes.map((b) => b.x));
+      const maxX = Math.max(...frontierBandBoxes.map((b) => b.x));
+      const maxRight = Math.max(...frontierBandBoxes.map((b) => b.x + b.width));
       if (maxX - minX <= 140) {
         const lineX = Math.max(8, minX - 14);
+        const bandW = Math.max(120, maxRight - lineX + 14);
+        const guideLabel = frontierHasReady ? "▼ READY FRONTIER" : "▼ ACTIVE FRONTIER";
+        const flagW = frontierHasReady ? 118 : 122;
         edgeSvgParts.push(
-          `<line class="exp-ready-guide-line" x1="${lineX.toFixed(1)}" y1="6" x2="${lineX.toFixed(1)}" y2="${(height - 8).toFixed(1)}" />`
+          `<rect class="exp-ready-guide-band" x="${lineX.toFixed(1)}" y="24" width="${bandW.toFixed(1)}" height="${Math.max(80, height - 34).toFixed(1)}" rx="6" />` +
+            `<line class="exp-ready-guide-line" x1="${lineX.toFixed(1)}" y1="24" x2="${lineX.toFixed(1)}" y2="${(height - 10).toFixed(1)}" />`
         );
         labelSvgParts.push(
           `<g class="exp-ready-guide-flag">` +
-            `<rect x="${(lineX - 46).toFixed(1)}" y="2" width="92" height="17" rx="3" />` +
-            `<text class="mono" x="${lineX.toFixed(1)}" y="13.5" text-anchor="middle">▼ READY FRONTIER</text>` +
+            `<rect x="${(lineX - flagW / 2).toFixed(1)}" y="3" width="${flagW}" height="20" rx="4" />` +
+            `<text class="mono" x="${lineX.toFixed(1)}" y="16.5" text-anchor="middle">${guideLabel}</text>` +
             `</g>`
         );
       }
@@ -1144,7 +2115,9 @@
         );
 
         const badgeText = meta.isMeta
-          ? `×${meta.count}`
+          ? meta.count > 1
+            ? `×${meta.count}`
+            : ""
           : meta.rel === "triggers_if"
             ? "if"
             : isGenealogy
@@ -1202,6 +2175,13 @@
       });
     });
 
+    layer.querySelectorAll("[data-jump-dir]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        selectEntity({ type: "direction", id: btn.dataset.jumpDir }, edgesList);
+      });
+    });
+
     layer.querySelectorAll("[data-inspect-dir]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -1213,6 +2193,31 @@
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         openDocDrawer(btn.dataset.openDoc);
+      });
+    });
+
+    layer.querySelectorAll("[data-bridge-id]").forEach((btn) => {
+      const bid = btn.dataset.bridgeId;
+      btn.addEventListener("mouseenter", () => syncActiveBridgeArcs(bid));
+      btn.addEventListener("mouseleave", () => syncActiveBridgeArcs(null));
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const meta = edgeMetaById.get(bid);
+        if (meta) selectEntity({ type: "edge", id: meta.id, edgeObj: meta }, edgesList);
+      });
+    });
+
+    layer.querySelectorAll(".exp-hist-card").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        selectEntity({ type: "direction", id: el.dataset.histCard }, edgesList);
+      });
+    });
+
+    layer.querySelectorAll(".exp-lane.is-compact").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        selectEntity({ type: "direction", id: el.dataset.dirId }, edgesList);
       });
     });
 
@@ -1255,13 +2260,15 @@
       <span class="lg-item" title="Conditional Kill: failed under a named constraint (e.g. step budget) — revivable if protocol.revive_if holds"><i class="lg-dot ep-conditional_kill"></i> conditional_kill</span>
       <span class="lg-item" title="Confounded: bug, data flaw, or provider warp invalidated the test; does NOT count against the hypothesis"><i class="lg-dot ep-confounded"></i> confounded</span>
       <span class="lg-item" title="Falsified: clean null/regression under a verified unconfounded protocol or hard structural invariant"><i class="lg-dot ep-falsified"></i> falsified</span>
+      <span class="lg-item" title="Currently Running: experiment active right now"><i class="lg-dot ep-running"></i> running</span>
       <span class="lg-item" title="Ready to Run: planned/conditional experiment whose upstream dependencies are all completed"><i class="lg-dot ep-ready"></i> ready</span>
       <span class="lg-item" title="Planned / Conditional: future experiment waiting on upstream runs or gate conditions"><i class="lg-dot is-planned"></i> planned</span>
       <span class="lg-item" title="Auto-computed Active-Base Frontier Champion on ${esc(primary)} (${esc(activeEv)})"><span class="exp-star">★</span> frontier</span>
       <span class="lg-item" title="Auto-computed Per-Niche MAP-Elites Champion (frontier_axes in project.yaml)"><span class="exp-niche-pip">◆</span> niche</span>
       <span class="lg-item" title="Reuses or merges methodology/weights from one or more parent experiments"><i class="lg-line accent"></i> reuses / merges</span>
       <span class="lg-item" title="Transfers a methodology/recipe discovered on another base model"><i class="lg-line info-dot"></i> transfer</span>
-      <span class="lg-item" title="Conditional gate edge: downstream run unlocks only if the trigger condition holds"><i class="lg-line warn-dash"></i> triggers_if</span>`;
+      <span class="lg-item" title="Conditional gate edge: downstream run unlocks only if the trigger condition holds"><i class="lg-line warn-dash"></i> triggers_if</span>
+      <span class="lg-item" title="Secondary cross-lane citation (reuses, uses_data, fixes_confound): hover chip to trace bridge arc, click to inspect"><span class="exp-lg-bridge mono">⇠ D##</span> bridge</span>`;
   }
 
   /* ==================== PAN / ZOOM VIEWPORT ==================== */
@@ -1379,6 +2386,7 @@
         const g = $("exp-edges-svg").querySelector(`[data-edge-id="${CSS.escape(sel.id)}"] .exp-edge-path`);
         if (g) g.classList.add("is-selected");
       }
+      syncActiveBridgeArcs(null);
     }
     void edgesList;
   }
@@ -1844,7 +2852,7 @@
       $("exp-filter-model").value = "all";
       await renderGraphCanvas();
     }
-    if (expState.view === "research" && expState.collapsedDirs.has(node.direction)) {
+    if (expState.view === "research" && !expState.nodePositions.has(node.id) && expState.collapsedDirs.has(node.direction)) {
       expState.collapsedDirs.delete(node.direction);
       expState.foldMode = "custom";
       updateFoldModeButton();
@@ -1939,6 +2947,7 @@
 
     $("exp-toggle-planned").addEventListener("change", (ev) => {
       expState.showPlanned = ev.target.checked;
+      if (expState.foldMode === "default") applyFoldMode("default", false);
       renderActiveView();
     });
 
