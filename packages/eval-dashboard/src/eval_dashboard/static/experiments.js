@@ -15,6 +15,7 @@
     showPlanned: true,
     showProbes: true,
     focusMode: false,
+    foldMode: "default", // "default" | "unfolded" | "folded" | "custom"
     collapsedDirs: new Set(),
     selection: null, // { type: "node" | "direction" | "edge", id: string, edgeObj?: object }
     coneIds: null, // Set<string> | null
@@ -323,6 +324,9 @@
       expState.modelFilter = expState.data.project.active_base ? "active" : "all";
       expState.evalFilter = expState.data.project.active_eval_version || "all";
       expState.filtersInitialized = true;
+      applyFoldMode("default", false);
+    } else if (expState.foldMode === "default") {
+      applyFoldMode("default", false);
     }
 
     populateFilterDropdowns();
@@ -849,8 +853,78 @@
       </div>`;
   }
 
+  function computeDefaultCollapsedDirs() {
+    const collapsed = new Set();
+    const data = expState.data;
+    if (!data?.available) return collapsed;
+
+    const readyIds = getReadyRunIds();
+    const activeDirs = new Set();
+    for (const n of data.nodes) {
+      if (
+        readyIds.has(n.id) ||
+        n.status === "running" ||
+        n.status === "planned" ||
+        n.status === "conditional"
+      ) {
+        activeDirs.add(n.direction);
+      }
+    }
+    // Fallback if no planned/ready/running directions exist: keep the active-base frontier direction open.
+    if (!activeDirs.size) {
+      const bestId = data.frontiers?.active_base?.best_node_id;
+      const bestNode = bestId ? getNodeMap().get(bestId) : null;
+      if (bestNode) activeDirs.add(bestNode.direction);
+    }
+    for (const d of data.directions) {
+      if (!activeDirs.has(d.id)) collapsed.add(d.id);
+    }
+    return collapsed;
+  }
+
+  function updateFoldModeButton() {
+    const btn = $("exp-btn-fold-mode");
+    if (!btn) return;
+    const labels = {
+      default: "Default",
+      unfolded: "Unfolded",
+      folded: "Folded",
+      custom: "Custom",
+    };
+    const nextHint = {
+      default: "Unfolded",
+      unfolded: "Folded",
+      folded: "Default",
+      custom: "Default",
+    };
+    btn.textContent = labels[expState.foldMode] || "Default";
+    btn.title = `Directions: ${labels[expState.foldMode]} (click for ${nextHint[expState.foldMode]}). Default collapses completed directions upstream of the ready frontier.`;
+  }
+
+  function applyFoldMode(mode, rerender = true) {
+    expState.foldMode = mode;
+    if (mode === "default") {
+      expState.collapsedDirs = computeDefaultCollapsedDirs();
+    } else if (mode === "unfolded") {
+      expState.collapsedDirs = new Set();
+    } else if (mode === "folded") {
+      expState.collapsedDirs = new Set((expState.data?.directions || []).map((d) => d.id));
+    }
+    updateFoldModeButton();
+    if (rerender && expState.view === "research") {
+      renderGraphCanvas().then(fitGraphToViewport);
+    }
+  }
+
+  function cycleFoldMode() {
+    const order = { default: "unfolded", unfolded: "folded", folded: "default", custom: "default" };
+    applyFoldMode(order[expState.foldMode] || "default", true);
+  }
+
   function renderDirectionHtml(dir, isCollapsed) {
     const isSelected = expState.selection?.type === "direction" && expState.selection.id === dir.id;
+    const activeFrontierId = expState.data?.frontiers?.active_base?.best_node_id;
+    const holdsActiveFrontier = Boolean(activeFrontierId && dir.frontier_node_id === activeFrontierId);
     const capStr =
       dir.budget_cap_usd !== null && dir.budget_cap_usd !== undefined
         ? `$${dir.spend_usd.toFixed(1)}/$${dir.budget_cap_usd.toFixed(0)}`
@@ -862,13 +936,13 @@
         ? `<span class="exp-rescue-pill" title="Human rescue override count on this direction (anti-sunk-cost tracker)">⚠ ${dir.rescue_count}</span>`
         : "";
     const frontierStr = dir.frontier_node_id
-      ? `Frontier: ${dir.frontier_node_id} (${(dir.frontier_score * 100).toFixed(1)}%)`
+      ? `${holdsActiveFrontier ? "★ " : ""}${dir.frontier_node_id} (${(dir.frontier_score * 100).toFixed(1)}%)`
       : `${dir.completed_count}/${dir.node_count} done`;
     const firstDoc = dir.docs?.[0] || "";
 
     if (isCollapsed) {
       return `
-        <div class="exp-dir-collapsed ${isSelected ? "is-selected" : ""} ${dir.scope_matches_active ? "" : "is-other-scope"}" data-dir-id="${esc(dir.id)}">
+        <div class="exp-dir-collapsed ${isSelected ? "is-selected" : ""} ${holdsActiveFrontier ? "has-frontier" : ""} ${dir.scope_matches_active ? "" : "is-other-scope"}" data-dir-id="${esc(dir.id)}">
           <div class="exp-dir-head">
             <button class="exp-fold-btn mono" data-toggle-dir="${esc(dir.id)}" type="button" title="Expand ${esc(dir.id)}">▸</button>
             <span class="exp-dir-id mono">${esc(dir.id)}</span>
@@ -1122,6 +1196,8 @@
         const dirId = btn.dataset.toggleDir;
         if (expState.collapsedDirs.has(dirId)) expState.collapsedDirs.delete(dirId);
         else expState.collapsedDirs.add(dirId);
+        expState.foldMode = "custom";
+        updateFoldModeButton();
         renderGraphCanvas().then(fitGraphToViewport);
       });
     });
@@ -1649,6 +1725,8 @@
     $("insp-toggle-fold").addEventListener("click", () => {
       if (expState.collapsedDirs.has(dir.id)) expState.collapsedDirs.delete(dir.id);
       else expState.collapsedDirs.add(dir.id);
+      expState.foldMode = "custom";
+      updateFoldModeButton();
       renderGraphCanvas().then(fitGraphToViewport);
       renderDirectionInspector(panel, dir);
     });
@@ -1728,8 +1806,7 @@
     const isState = nextView === "state";
     $("exp-graph-wrap").hidden = isState;
     $("exp-state-wrap").hidden = !isState;
-    $("exp-btn-collapse-all").disabled = nextView !== "research";
-    $("exp-btn-expand-all").disabled = nextView !== "research";
+    $("exp-btn-fold-mode").disabled = nextView !== "research";
     $("exp-btn-fit").disabled = isState;
     if (!isState) {
       await renderGraphCanvas();
@@ -1769,6 +1846,8 @@
     }
     if (expState.view === "research" && expState.collapsedDirs.has(node.direction)) {
       expState.collapsedDirs.delete(node.direction);
+      expState.foldMode = "custom";
+      updateFoldModeButton();
       await renderGraphCanvas();
     }
     selectEntity({ type: "node", id: node.id });
@@ -1868,16 +1947,7 @@
       renderActiveView();
     });
 
-    $("exp-btn-collapse-all").addEventListener("click", () => {
-      for (const d of expState.data?.directions || []) expState.collapsedDirs.add(d.id);
-      renderGraphCanvas().then(fitGraphToViewport);
-    });
-
-    $("exp-btn-expand-all").addEventListener("click", () => {
-      expState.collapsedDirs.clear();
-      renderGraphCanvas().then(fitGraphToViewport);
-    });
-
+    $("exp-btn-fold-mode").addEventListener("click", cycleFoldMode);
     $("exp-btn-fit").addEventListener("click", fitGraphToViewport);
     $("exp-btn-clear-focus").addEventListener("click", clearCausalCone);
     $("exp-btn-focus-mode").addEventListener("click", () => toggleFocusMode());

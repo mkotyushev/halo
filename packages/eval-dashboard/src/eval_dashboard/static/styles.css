@@ -1150,6 +1150,11 @@ body.is-experiments-page.is-exp-focus .exp-frontier-strip { display: none; }
 }
 .exp-dir-collapsed:hover,
 .exp-dir-collapsed.is-selected { border-color: var(--accent); }
+.exp-dir-collapsed.has-frontier {
+  border-color: var(--accent);
+  border-left-width: 3px;
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface));
+}
 .exp-dir-collapsed-meta {
   padding: 6px 10px 8px;
   font-size: 11px;
