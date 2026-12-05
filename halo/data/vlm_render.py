@@ -151,7 +151,20 @@ def reject_over_length_vlm_batch(encoded, max_length: int | None, subject: str) 
     )
 
 
+def _is_encoded_image_dict(value: Any) -> bool:
+    """True for a HuggingFace ``Image(decode=False)`` payload holding raw bytes or a local path."""
+    return (
+        isinstance(value, dict)
+        and set(value).issubset({"bytes", "path"})
+        and (value.get("bytes") is not None or value.get("path") is not None)
+    )
+
+
 def decode_image(image_data) -> Image.Image:
+    if _is_encoded_image_dict(image_data):
+        if image_data.get("bytes") is not None:
+            return Image.open(io.BytesIO(image_data["bytes"]))
+        return Image.open(image_data["path"]).convert("RGB")
     if isinstance(image_data, str):
         if image_data.startswith("data:image"):
             image_data = image_data.split(",")[1]
@@ -251,9 +264,12 @@ def extract_conversation_images(
     conversation: list[dict[str, Any]],
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
-    """The conversation with each image replaced by a bare placeholder, and the decoded images. Each message keeps every
-    key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`."""
+    *,
+    preserve_encoded_images: bool = False,
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """The conversation with each image replaced by a bare placeholder, and the extracted images. When
+    ``preserve_encoded_images`` is set, HuggingFace ``Image(decode=False)`` payloads pass through without a decode and
+    lossy re-encode cycle."""
     reject_unsupported_media_parts(conversation, "This row")
     # Without a system role the prompt is folded into the first turn, not emitted as one the template drops.
     conversation = fold_system_into_conversation(
@@ -280,7 +296,11 @@ def extract_conversation_images(
             new_content = []
             for item in content:
                 if item.get("type") == IMAGE_PART_TYPE:
-                    images.append(decode_image_part(item))
+                    payload = item.get(IMAGE_PART_PAYLOAD_KEY)
+                    if preserve_encoded_images and _is_encoded_image_dict(payload):
+                        images.append(payload)
+                    else:
+                        images.append(decode_image_part(item))
                     new_content.append({"type": IMAGE_PART_TYPE})  # processor expects this placeholder
                 else:
                     # Arrow pads a text part with a null image key, which templates test for (Qwen-VL).

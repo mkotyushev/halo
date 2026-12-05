@@ -10,9 +10,16 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from datasets import load_dataset, load_from_disk
+from datasets import Features, load_dataset, load_from_disk
 from PIL import Image
 
+from halo.data.collators.self_distill import spatial_image_key, spatial_row_key
+from halo.data.pipeline.vlm_rows import (
+    build_vlm_history,
+    build_vlm_row_processor,
+    raw_image_map_view,
+    vlm_map_features,
+)
 from scripts.before_training.build_vision_dataset import (
     SCALE20K_DENSE_SIDES,
     _compute_format_and_count_audit,
@@ -267,6 +274,43 @@ def test_disk_backed_jpeg_dataset_roundtrip_and_unveil_presence_override(tmp_pat
     assert len(reloaded) == 4 and reloaded[0]["images"][0].size == (320, 240)
     reloaded_pq = load_dataset("parquet", data_files=str(pq_path), split="train")
     assert len(reloaded_pq) == 4 and reloaded_pq[0]["images"][0].size == (320, 240)
+
+    # Verify raw_image_map_view + preserve_encoded_images keeps JPEG bytes lossless across VLM map so spatial keys match.
+    noisy_img = Image.effect_noise((224, 224), 45.0).convert("RGB")
+    jpeg_rows = [
+        make_halo_row(
+            system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+            user_text=f"Noisy JPEG row {i}",
+            assistant_text="A",
+            images=[noisy_img],
+            answer="A",
+            solution="",
+            confidence=1.0,
+            source="unit_test",
+            task_type="detection",
+        )
+        for i in range(3)
+    ]
+    encode_row_images(jpeg_rows, quality=95)
+    jpeg_ds = build_disk_backed_dataset(jpeg_rows, HALO_VLM_FEATURES, cache_dir=cache_dir, tag="jpeg_rt", writer_batch_size=2)
+    direct = []
+    for row in jpeg_ds:
+        h, ims = build_vlm_history(row["messages"], row["images"], model_supports_system_role=True)
+        direct.append((spatial_row_key(h, ims), spatial_image_key(ims[0])))
+    pfn = build_vlm_row_processor(
+        conversation_field="messages",
+        model_supports_system_role=True,
+        images_field="images",
+        preserve_encoded_images=True,
+    )
+    dropped = sorted(set(jpeg_ds.column_names) - {"task_type"})
+    mapped_jpeg = raw_image_map_view(jpeg_ds, "images").map(
+        pfn,
+        remove_columns=dropped,
+        features=Features({"task_type": jpeg_ds.features["task_type"], **vlm_map_features()}),
+    )
+    for idx, row in enumerate(mapped_jpeg):
+        assert (spatial_row_key(row["history"], row["images"]), spatial_image_key(row["images"][0])) == direct[idx]
 
     # UNVEIL presence override disables presence_logits on positive-GT rows and leaves it untouched when disabled.
     out_on = SimpleNamespace(presence_logits=torch.tensor([[-5.0]]))
