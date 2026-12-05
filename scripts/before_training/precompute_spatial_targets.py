@@ -41,13 +41,15 @@ SAM3_REPO_ID = "facebook/sam3"
 RIDGE_SCALE_GRID: tuple[float, ...] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _COUNT_PHRASE_RE = re.compile(
-    r"how many\s+(.+?)\s+(?:instances?\s+are|are\s+there|are\s+visible|are\s+in|can\s+you\s+see|do\s+you\s+see)",
+    r"(?:how many|count\s+(?:the\s+number\s+of\s+)?(?:all\s+)?)\s*(.+?)\s+"
+    r"(?:instances?\s+are|are\s+there|are\s+visible|are\s+in|visible\s+in|in\s+(?:this|the)\s+image|can\s+you\s+see|do\s+you\s+see)",
     re.IGNORECASE,
 )
 _LOCATE_PHRASE_RE = re.compile(
     r"(?:locate|detect|find)\s+(?:all\s+(?:instances\s+of\s+)?)?(.+?)(?:\.|,|\s+in\s+(?:this|the)\s+image|\s+and\s+return|\s+respond)",
     re.IGNORECASE,
 )
+_MULTICLASS_PROMPT_PREFIX = "detect every instance of the following classes"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -176,8 +178,20 @@ def _extract_user_prompt(history: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _is_multiclass_detection_row(user_prompt: str, answer: str, source: str = "") -> bool:
+    """Return True for multi-class dense detection rows whose target is ``[{"label", "bbox"}, ...]``."""
+    if source.startswith("openimages_dense"):
+        return True
+    if _MULTICLASS_PROMPT_PREFIX in user_prompt.lower():
+        return True
+    stripped = answer.lstrip()
+    return stripped.startswith("[{") and '"bbox"' in stripped
+
+
 def _extract_query_phrase(user_prompt: str) -> str:
     """Extract the clean short concept noun phrase from detection, abstention, counting, or grounding prompts."""
+    if _MULTICLASS_PROMPT_PREFIX in user_prompt.lower():
+        return ""
     match = _QUOTED_PHRASE_RE.search(user_prompt)
     if match:
         return match.group(1).strip()
@@ -190,23 +204,38 @@ def _extract_query_phrase(user_prompt: str) -> str:
     return user_prompt.strip()[:80]
 
 
+def _append_valid_box(raw_box: Any, out: list[tuple[float, float, float, float]]) -> None:
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        x1, y1, x2, y2 = (max(0.0, min(1000.0, float(v))) for v in raw_box)
+        if x2 > x1 and y2 > y1:
+            out.append((x1, y1, x2, y2))
+
+
 def _parse_gt_boxes_1000(answer: str) -> list[tuple[float, float, float, float]]:
-    """Parse ``[x1, y1, x2, y2]`` or ``[[x1, y1, x2, y2], ...]`` in normalized ``[0, 1000]`` coordinates."""
+    """Parse single-box, box-list, multi-class ``[{"label", "bbox"}]``, or ``{"boxes": [...]}`` GT coordinates."""
     if not answer:
         return []
     try:
         parsed = json.loads(answer)
     except json.JSONDecodeError:
         return []
+    boxes: list[tuple[float, float, float, float]] = []
+    if isinstance(parsed, dict):
+        raw_boxes = parsed.get("boxes")
+        if isinstance(raw_boxes, list):
+            for box in raw_boxes:
+                _append_valid_box(box, boxes)
+        return boxes
     if not isinstance(parsed, list) or not parsed:
         return []
-    raw_boxes = [parsed] if isinstance(parsed[0], (int, float)) else parsed
-    boxes: list[tuple[float, float, float, float]] = []
-    for box in raw_boxes:
-        if isinstance(box, (list, tuple)) and len(box) == 4:
-            x1, y1, x2, y2 = (max(0.0, min(1000.0, float(v))) for v in box)
-            if x2 > x1 and y2 > y1:
-                boxes.append((x1, y1, x2, y2))
+    if isinstance(parsed[0], (int, float)):
+        _append_valid_box(parsed, boxes)
+        return boxes
+    for item in parsed:
+        if isinstance(item, dict):
+            _append_valid_box(item.get("bbox") or item.get("bbox_2d"), boxes)
+        else:
+            _append_valid_box(item, boxes)
     return boxes
 
 
@@ -322,9 +351,12 @@ def _extract_klal_and_concept_targets(
             empty_bos,
         )
 
+    sam_eligible_items = [item for item in klal_items if not item.get("gt_mask_only", False)]
+    gt_only_items = [item for item in klal_items if item.get("gt_mask_only", False)]
+
     sam_model: Sam3Model | None = None
     sam_processor: Sam3Processor | None = None
-    if not skip_sam3:
+    if not skip_sam3 and (sam_eligible_items or (precompute_concepts and unique_concepts)):
         logger.info("Loading frozen SAM 3 (%s) for KLAL silhouettes & B5 concept targets...", SAM3_REPO_ID)
         sam_model = Sam3Model.from_pretrained(SAM3_REPO_ID, trust_remote_code=False, dtype=dtype).to(device).eval()
         sam_processor = Sam3Processor.from_pretrained(SAM3_REPO_ID, trust_remote_code=False)
@@ -334,8 +366,32 @@ def _extract_klal_and_concept_targets(
     total_matched = 0
 
     with torch.inference_mode():
-        for start in range(0, len(klal_items), batch_size):
-            chunk = klal_items[start : start + batch_size]
+        for item in gt_only_items:
+            img: Image.Image = item["image"]
+            w, h = img.size
+            gt_mask = _gt_box_mask_hw(item["boxes_1000"], h, w)
+            task = item["task_type"]
+            t_stat = stats_by_task.setdefault(task, {"total": 0, "sam3_matched": 0, "gt_mask_only": 0})
+            t_stat["total"] += 1
+            t_stat["gt_mask_only"] = t_stat.get("gt_mask_only", 0) + 1
+            klal_index[item["row_key"]] = len(maps)
+            maps.append(_pool_to_klal_dist(gt_mask, grid_size))
+            img_key = item.get("img_key")
+            if img_key:
+                fg_grid = (
+                    F.adaptive_avg_pool2d(gt_mask.unsqueeze(0).unsqueeze(0).float(), (grid_size, grid_size))
+                    .squeeze(0)
+                    .squeeze(0)
+                    .clamp(0.0, 1.0)
+                )
+                prev = fg_masks_by_img_key.get(img_key)
+                fg_masks_by_img_key[img_key] = fg_grid if prev is None else torch.maximum(prev, fg_grid)
+
+        if gt_only_items:
+            logger.info("Built exact multi-box GT KLAL & fg masks for %d dense multi-class rows", len(gt_only_items))
+
+        for start in range(0, len(sam_eligible_items), batch_size):
+            chunk = sam_eligible_items[start : start + batch_size]
             sam_results: list[dict[str, torch.Tensor]] | None = None
             if sam_model is not None and sam_processor is not None:
                 imgs = [item["image"] for item in chunk]
@@ -350,7 +406,7 @@ def _extract_klal_and_concept_targets(
                 )
 
             for offset, item in enumerate(chunk):
-                img: Image.Image = item["image"]
+                img = item["image"]
                 w, h = img.size
                 boxes_1000 = item["boxes_1000"]
                 gt_mask = _gt_box_mask_hw(boxes_1000, h, w)
@@ -395,12 +451,12 @@ def _extract_klal_and_concept_targets(
                     prev = fg_masks_by_img_key.get(img_key)
                     fg_masks_by_img_key[img_key] = fg_grid if prev is None else torch.maximum(prev, fg_grid)
 
-            done = min(start + batch_size, len(klal_items))
-            if done % 200 == 0 or done == len(klal_items):
+            done = min(start + batch_size, len(sam_eligible_items))
+            if done % 200 == 0 or done == len(sam_eligible_items):
                 logger.info(
                     "KLAL extraction progress: %d/%d (SAM 3 GT-matched=%.1f%%)",
                     done,
-                    len(klal_items),
+                    len(sam_eligible_items),
                     100.0 * total_matched / max(1, done),
                 )
 
@@ -442,11 +498,18 @@ def _extract_klal_and_concept_targets(
     stacked = torch.stack(maps, dim=0) if maps else torch.zeros((0, grid_size, grid_size), dtype=torch.float16)
     summary = {
         "total": len(maps),
+        "sam3_eligible": len(sam_eligible_items),
+        "gt_mask_only": len(gt_only_items),
         "sam3_matched": total_matched,
-        "sam3_match_rate": round(total_matched / max(1, len(maps)), 4),
+        "sam3_match_rate": round(total_matched / max(1, len(sam_eligible_items)), 4),
         "unique_fg_mask_images": len(fg_masks_by_img_key),
         "by_task": {
-            task: {**counts, "match_rate": round(counts["sam3_matched"] / max(1, counts["total"]), 4)}
+            task: {
+                **counts,
+                "match_rate": round(
+                    counts["sam3_matched"] / max(1, counts["total"] - counts.get("gt_mask_only", 0)), 4
+                ),
+            }
             for task, counts in sorted(stats_by_task.items())
         },
     }
@@ -999,7 +1062,11 @@ def main(argv: list[str] | None = None) -> None:
             row_key = spatial_row_key(history, imgs)
             img = imgs[0] if imgs else None
             img_key = spatial_image_key(img) if img is not None else ""
-            phrase = _extract_query_phrase(_extract_user_prompt(history)) if task in PERCEPTION_TASK_TYPES else ""
+            user_prompt = _extract_user_prompt(history)
+            answer_str = str(row.get("answer") or "")
+            source_str = str(row.get("source") or "")
+            is_multiclass = task == "detection" and _is_multiclass_detection_row(user_prompt, answer_str, source_str)
+            phrase = _extract_query_phrase(user_prompt) if (task in PERCEPTION_TASK_TYPES and not is_multiclass) else ""
 
             if task in PERCEPTION_TASK_TYPES and phrase:
                 cid = concept_to_id.get(phrase)
@@ -1010,23 +1077,38 @@ def main(argv: list[str] | None = None) -> None:
                 concept_index[row_key] = cid
 
             if task in KLAL_TASK_TYPES:
-                presence_labels[row_key] = 1.0
-                if img is not None and row_key not in seen_klal_keys:
-                    boxes = _parse_gt_boxes_1000(str(row.get("answer") or ""))
-                    if boxes:
-                        seen_klal_keys.add(row_key)
-                        klal_items.append(
-                            {
-                                "row_key": row_key,
-                                "img_key": img_key,
-                                "task_type": task,
-                                "image": img,
-                                "phrase": phrase,
-                                "boxes_1000": boxes,
-                            }
-                        )
+                boxes = _parse_gt_boxes_1000(answer_str)
+                presence_labels[row_key] = 1.0 if boxes else 0.0
+                if img is not None and row_key not in seen_klal_keys and boxes:
+                    seen_klal_keys.add(row_key)
+                    klal_items.append(
+                        {
+                            "row_key": row_key,
+                            "img_key": img_key,
+                            "task_type": task,
+                            "image": img,
+                            "phrase": phrase,
+                            "boxes_1000": boxes,
+                            "gt_mask_only": is_multiclass,
+                        }
+                    )
             elif task == "abstention":
                 presence_labels[row_key] = 0.0
+            elif task == "counting" and img is not None and row_key not in seen_klal_keys:
+                boxes = _parse_gt_boxes_1000(answer_str)
+                if boxes:
+                    seen_klal_keys.add(row_key)
+                    klal_items.append(
+                        {
+                            "row_key": row_key,
+                            "img_key": img_key,
+                            "task_type": task,
+                            "image": img,
+                            "phrase": phrase,
+                            "boxes_1000": boxes,
+                            "gt_mask_only": True,
+                        }
+                    )
 
             if task in PERCEPTION_TASK_TYPES and img is not None and img_key and img_key not in unique_perc_imgs:
                 unique_perc_imgs[img_key] = img
