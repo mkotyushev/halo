@@ -21,7 +21,12 @@ from safetensors.torch import save_file as save_safetensors
 from transformers import AutoImageProcessor, AutoProcessor, RadioModel, Sam3Model, Sam3Processor
 
 from halo.data.collators.self_distill import spatial_image_key, spatial_row_key
-from halo.data.pipeline.vlm_rows import build_vlm_history, build_vlm_row_processor, vlm_map_features
+from halo.data.pipeline.vlm_rows import (
+    build_vlm_history,
+    build_vlm_row_processor,
+    raw_image_map_view,
+    vlm_map_features,
+)
 from halo.log import configure_cli_logging
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.finalization import finalize_loaded_model
@@ -301,10 +306,11 @@ def _verify_collator_key_roundtrip(
         system_prompt=None,
         model_supports_system_role=True,
         images_field=images_field,
+        preserve_encoded_images=True,
     )
     dropped = sorted(set(sub.column_names) - {task_type_field})
     passed = {task_type_field: sub.features[task_type_field]} if task_type_field in sub.column_names else {}
-    mapped = sub.map(
+    mapped = raw_image_map_view(sub, images_field).map(
         processor_fn,
         remove_columns=dropped,
         features=Features({**passed, **vlm_map_features()}),

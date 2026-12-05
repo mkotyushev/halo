@@ -6,7 +6,6 @@ from typing import Any
 
 import datasets
 from datasets.features import Json
-from PIL import Image
 
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
@@ -86,13 +85,27 @@ def normalize_vlm_conversation(conversation: list[dict[str, Any]], images: Any =
     return messages
 
 
+def raw_image_map_view(split: datasets.Dataset, images_field: str | None) -> datasets.Dataset:
+    """Disable PIL decoding on an encoded Image column during map so Arrow bytes pass through lossless."""
+    if not images_field or images_field not in split.features:
+        return split
+    feat = split.features[images_field]
+    if isinstance(feat, datasets.Image):
+        return split.cast_column(images_field, datasets.Image(decode=False))
+    inner = getattr(feat, "feature", None)
+    if isinstance(inner, datasets.Image):
+        return split.cast_column(images_field, type(feat)(datasets.Image(decode=False)))
+    return split
+
+
 def build_vlm_history(
     raw_conversation: Any,
     images: Any = None,
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
+    preserve_encoded_images: bool = False,
+) -> tuple[list[dict[str, Any]], list[Any]]:
     """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
     non-JSON string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
@@ -105,6 +118,7 @@ def build_vlm_history(
         normalize_vlm_conversation(conversation, images),
         system_prompt=system_prompt,
         model_supports_system_role=model_supports_system_role,
+        preserve_encoded_images=preserve_encoded_images,
     )
 
 
@@ -115,6 +129,8 @@ def build_vlm_row_processor(
     tools_field: str | None = None,
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
+    *,
+    preserve_encoded_images: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Images extracted, the conversation reshaped into history. No tokenizer: the render runs later in
     ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
@@ -125,6 +141,7 @@ def build_vlm_row_processor(
             row.get(images_field) if images_field else None,
             system_prompt=system_prompt,
             model_supports_system_role=model_supports_system_role,
+            preserve_encoded_images=preserve_encoded_images,
         )
 
         # JSON keeps the column str|None; native list-of-dicts risks Arrow schema drift across rows.
@@ -237,7 +254,7 @@ def prepare_vlm_dataset(
         "images_field": args.images_field
         or next((column for column in VLM_RAW_IMAGE_COLUMNS if column in ds["train"].column_names), None),
     }
-    process_row = build_vlm_row_processor(**cache_key_extras)
+    process_row = build_vlm_row_processor(**cache_key_extras, preserve_encoded_images=True)
     mapped = {}
     for name, split in ds.items():
         # Sorted: the list feeds the cache key, and set order is hash-randomized per process.
@@ -245,7 +262,7 @@ def prepare_vlm_dataset(
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.
         passed = {column: split.features[column] for column in split.column_names if column not in dropped}
         mapped[name] = coordinated_map(
-            datasets.DatasetDict({name: split}),
+            datasets.DatasetDict({name: raw_image_map_view(split, cache_key_extras["images_field"])}),
             process_row,
             num_proc=num_proc,
             remove_columns=dropped,
