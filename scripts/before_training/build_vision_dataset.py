@@ -12,6 +12,7 @@ import math
 import os
 import random
 import re
+import shutil
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -20,7 +21,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from datasets import Dataset, DatasetDict, Features, Value, load_dataset, load_from_disk
+from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_dataset, load_from_disk
 from datasets import Image as HFImage
 from openai import OpenAI
 from PIL import Image, ImageDraw
@@ -147,6 +148,96 @@ TEXT_MCQ_IF_PROMPTS: tuple[str, ...] = (
 _LEAK_WORDS_RE = re.compile(r"\b(?:red\s+box|red\s+rectangle|bounding\s+box|highlighted|outlined|red\s+border)\b", re.I)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 _DIGIT_RE = re.compile(r"\d")
+
+
+def encode_image_jpeg_bytes(img: Image.Image | dict[str, Any], *, quality: int = 95) -> dict[str, Any]:
+    """Encode an RGB PIL image into a compact HF Image dict ``{'bytes': ..., 'path': None}`` (JPEG 4:4:4)."""
+    if isinstance(img, dict) and img.get("bytes") is not None:
+        return {"bytes": img["bytes"], "path": None}
+    if not isinstance(img, Image.Image):
+        raise TypeError(f"Unsupported image payload for JPEG encoding: {type(img).__name__}")
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, subsampling=0)
+    return {"bytes": buf.getvalue(), "path": None}
+
+
+def decode_row_image(img: Image.Image | dict[str, Any]) -> Image.Image:
+    """Decode either a PIL image or a compact HF ``{'bytes': ..., 'path': ...}`` image dict to RGB PIL."""
+    if isinstance(img, Image.Image):
+        return img.convert("RGB")
+    if isinstance(img, dict) and img.get("bytes") is not None:
+        with Image.open(io.BytesIO(img["bytes"])) as opened:
+            return opened.convert("RGB")
+    if isinstance(img, dict) and img.get("path"):
+        with Image.open(img["path"]) as opened:
+            return opened.convert("RGB")
+    raise TypeError(f"Unsupported image payload: {type(img).__name__}")
+
+
+def encode_row_images(rows: list[dict[str, Any]], *, quality: int = 95) -> list[dict[str, Any]]:
+    """Convert embedded PIL images in ``rows`` to compact JPEG bytes in-place to stay below PyArrow's 2 GiB cap."""
+    for row in rows:
+        imgs = row.get("images")
+        if imgs:
+            row["images"] = [encode_image_jpeg_bytes(im, quality=quality) for im in imgs]
+    return rows
+
+
+def build_disk_backed_dataset(
+    rows: list[dict[str, Any]],
+    features: Features,
+    *,
+    cache_dir: Path,
+    tag: str,
+    writer_batch_size: int = 256,
+) -> Dataset:
+    """Stream rows to a disk-backed Arrow Dataset via ``from_generator`` so >2 GiB image tables never overflow."""
+    sub_cache = cache_dir / f"{tag}_{len(rows)}_{time.time_ns()}"
+    sub_cache.mkdir(parents=True, exist_ok=True)
+
+    def _gen():
+        yield from rows
+
+    return Dataset.from_generator(
+        _gen,
+        features=features,
+        cache_dir=str(sub_cache),
+        writer_batch_size=writer_batch_size,
+    )
+
+
+def _save_stage_rows(rows: list[dict[str, Any]], gkeys: list[str], stage_path: Path, cache_dir: Path) -> None:
+    """Persist one source stage as disk-backed Arrow shards + group_keys.json for crash-safe resume."""
+    encode_row_images(rows)
+    stage_path.mkdir(parents=True, exist_ok=True)
+    ds = build_disk_backed_dataset(rows, HALO_VLM_FEATURES, cache_dir=cache_dir, tag=stage_path.name)
+    ds.save_to_disk(str(stage_path / "ds"), max_shard_size="500MB")
+    (stage_path / "group_keys.json").write_text(json.dumps(gkeys), encoding="utf-8")
+
+
+def _load_stage_rows(stage_path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Reload one cached source stage keeping image columns as raw bytes (decode=False) to keep RAM small."""
+    ds = load_from_disk(str(stage_path / "ds"))
+    raw_features = ds.features.copy()
+    raw_features["images"] = Sequence(HFImage(decode=False))
+    ds = ds.cast(raw_features)
+    rows = [ds[i] for i in range(len(ds))]
+    gkeys = list(json.loads((stage_path / "group_keys.json").read_text(encoding="utf-8")))
+    return rows, gkeys
+
+
+def _save_replay_pool(pool: list[tuple[str, Image.Image | dict[str, Any]]], pool_path: Path, cache_dir: Path) -> None:
+    pool_features = Features({"sha": Value("string"), "image": HFImage()})
+    records = [{"sha": sha, "image": encode_image_jpeg_bytes(img)} for sha, img in pool]
+    pool_path.mkdir(parents=True, exist_ok=True)
+    ds = build_disk_backed_dataset(records, pool_features, cache_dir=cache_dir, tag=pool_path.name)
+    ds.save_to_disk(str(pool_path / "ds"), max_shard_size="500MB")
+
+
+def _load_replay_pool(pool_path: Path) -> list[tuple[str, dict[str, Any]]]:
+    ds = load_from_disk(str(pool_path / "ds"))
+    ds = ds.cast_column("image", HFImage(decode=False))
+    return [(str(ds[i]["sha"]), ds[i]["image"]) for i in range(len(ds))]
 
 
 def resolve_count_bucket(count: int) -> str:
@@ -709,9 +800,10 @@ def build_or_load_eval_dedup_index(cache_path: Path) -> EvalDedupIndex:
     return index
 
 
-def _pil_to_data_url(img: Image.Image) -> str:
+def _pil_to_data_url(img: Image.Image | dict[str, Any]) -> str:
+    pil = decode_row_image(img)
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=90)
+    pil.save(buf, format="JPEG", quality=90)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 
@@ -735,12 +827,12 @@ def _build_api_client(provider: str) -> OpenAI | None:
 def _synthesize_referring_expression(
     client: OpenAI,
     model_name: str,
-    img: Image.Image,
+    img: Image.Image | dict[str, Any],
     label: str,
     norm_box: tuple[int, int, int, int],
 ) -> str | None:
     """Draw a red GT box on a temporary copy and ask a partner VLM for a clean referring phrase."""
-    overlay = img.convert("RGB").copy()
+    overlay = decode_row_image(img).copy()
     w, h = overlay.size
     x1 = int(round(norm_box[0] * w / 1000.0))
     y1 = int(round(norm_box[1] * h / 1000.0))
@@ -918,15 +1010,16 @@ def _collect_visual_qa_replay_rows(
         key = f"{sha}_{'yn' if require_yesno else 'sw'}"
         rec = cached.get(key)
         if rec is None and ref_provider == "none":
+            w_im, h_im = decode_row_image(img).size
             rec = {
                 "key": key,
                 "mcq": {
                     "question": "Which option best describes the image orientation?",
                     "options": {"A": "Landscape", "B": "Portrait", "C": "Square", "D": "Circular"},
-                    "answer": "A" if img.size[0] > img.size[1] else ("B" if img.size[1] > img.size[0] else "C"),
+                    "answer": "A" if w_im > h_im else ("B" if h_im > w_im else "C"),
                 },
                 "short": (
-                    {"kind": "yesno", "question": "Is the image wider than it is tall?", "answer": "Yes" if img.size[0] > img.size[1] else "No"}
+                    {"kind": "yesno", "question": "Is the image wider than it is tall?", "answer": "Yes" if w_im > h_im else "No"}
                     if require_yesno
                     else {"kind": "short_word", "question": "What is the primary image format?", "answer": "photograph"}
                 ),
@@ -1105,6 +1198,7 @@ def _collect_pixmo_count_stratified(
                             source="pixmo_count_bare",
                             task_type="counting",
                         )
+                    row["images"] = [encode_image_jpeg_bytes(im) for im in row["images"]]
                     rows.append(row)
                     group_keys.append(sha)
                     bucket_counts[b] += 1
@@ -1266,11 +1360,11 @@ def _collect_openimages_scale20k(
 
         # Dedicated collage pool: images used in collages are never emitted as standalone rows (zero train/test leakage).
         if len(collage_tiles) < collage_tiles_target and 6 <= len(all_dense_boxes) <= 35:
-            collage_tiles.append((sha, resize_rgb_image(rgb_full, 672), all_dense_boxes))
+            collage_tiles.append((sha, encode_image_jpeg_bytes(resize_rgb_image(rgb_full, 672)), all_dense_boxes))
             continue
 
         if len(replay_image_pool) < replay_pool_limit:
-            replay_image_pool.append((sha, img_672))
+            replay_image_pool.append((sha, encode_image_jpeg_bytes(img_672)))
 
         # 1) Prioritize rare high-count box-grounded counting buckets first so counts 6..16+ fill evenly.
         if len(rows_count_boxes) < n_count_boxes:
@@ -1290,11 +1384,11 @@ def _collect_openimages_scale20k(
             if picked_cnt_lbl is not None:
                 c_boxes = by_label_dense[picked_cnt_lbl]
                 side = resolve_adaptive_side(rgb_full.size[0], rgb_full.size[1], SCALE20K_STANDARD_SIDES, len(c_boxes), rng)
-                rows_count_boxes.append(
-                    build_box_grounded_count_row(
-                        resize_rgb_image(rgb_full, side), picked_cnt_lbl, c_boxes, source="openimages_count_boxes"
-                    )
+                cbox_row = build_box_grounded_count_row(
+                    resize_rgb_image(rgb_full, side), picked_cnt_lbl, c_boxes, source="openimages_count_boxes"
                 )
+                cbox_row["images"] = [encode_image_jpeg_bytes(im) for im in cbox_row["images"]]
+                rows_count_boxes.append(cbox_row)
                 gkeys_count_boxes.append(sha)
                 count_box_filled[resolve_count_bucket(len(c_boxes))] += 1
                 continue
@@ -1307,11 +1401,11 @@ def _collect_openimages_scale20k(
                 side = resolve_adaptive_side(rot_img.size[0], rot_img.size[1], (896, 1008, 1344), len(rot_boxes), rng)
                 present_cls = sorted({lbl for lbl, _ in rot_boxes})
                 q_cls = _add_distractors(present_cls, all_labels)
-                rows_dense_rot.append(
-                    build_multiclass_detection_row(
-                        resize_rgb_image(rot_img, side), rot_boxes, q_cls, source="openimages_dense_rot"
-                    )
+                rot_row = build_multiclass_detection_row(
+                    resize_rgb_image(rot_img, side), rot_boxes, q_cls, source="openimages_dense_rot"
                 )
+                rot_row["images"] = [encode_image_jpeg_bytes(im) for im in rot_row["images"]]
+                rows_dense_rot.append(rot_row)
                 gkeys_dense_rot.append(sha)
                 continue
 
@@ -1323,11 +1417,11 @@ def _collect_openimages_scale20k(
                 side = resolve_adaptive_side(c_img.size[0], c_img.size[1], (672, 896, 1008, 1344), len(c_boxes), rng)
                 present_cls = sorted({lbl for lbl, _ in c_boxes})
                 q_cls = _add_distractors(present_cls, all_labels)
-                rows_dense_crop.append(
-                    build_multiclass_detection_row(
-                        resize_rgb_image(c_img, side), c_boxes, q_cls, source="openimages_dense_crop"
-                    )
+                crop_row = build_multiclass_detection_row(
+                    resize_rgb_image(c_img, side), c_boxes, q_cls, source="openimages_dense_crop"
                 )
+                crop_row["images"] = [encode_image_jpeg_bytes(im) for im in crop_row["images"]]
+                rows_dense_crop.append(crop_row)
                 gkeys_dense_crop.append(sha)
                 continue
 
@@ -1336,11 +1430,11 @@ def _collect_openimages_scale20k(
             side = resolve_adaptive_side(rgb_full.size[0], rgb_full.size[1], SCALE20K_DENSE_SIDES, len(all_dense_boxes), rng)
             present_cls = sorted({lbl for lbl, _ in all_dense_boxes})
             q_cls = _add_distractors(present_cls, all_labels)
-            rows_dense_det.append(
-                build_multiclass_detection_row(
-                    resize_rgb_image(rgb_full, side), all_dense_boxes, q_cls, source="openimages_dense_det"
-                )
+            dense_row = build_multiclass_detection_row(
+                resize_rgb_image(rgb_full, side), all_dense_boxes, q_cls, source="openimages_dense_det"
             )
+            dense_row["images"] = [encode_image_jpeg_bytes(im) for im in dense_row["images"]]
+            rows_dense_det.append(dense_row)
             gkeys_dense_det.append(sha)
             continue
 
@@ -1362,7 +1456,7 @@ def _collect_openimages_scale20k(
                 ref_img = img_672 if len(ref_candidates) < 750 else resize_rgb_image(
                     rgb_full, SCALE20K_STANDARD_SIDES[rng.randrange(len(SCALE20K_STANDARD_SIDES))]
                 )
-                ref_candidates.append((sha, ref_img, pick_lbl, pick_box))
+                ref_candidates.append((sha, encode_image_jpeg_bytes(ref_img), pick_lbl, pick_box))
                 continue
 
         # 6) Single-class detection (1-25 boxes, min_box >= 8) preserving COCO-Det format.
@@ -1386,7 +1480,7 @@ def _collect_openimages_scale20k(
                     system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
                     user_text=prompt,
                     assistant_text=box_json,
-                    images=[resize_rgb_image(rgb_full, side)],
+                    images=[encode_image_jpeg_bytes(resize_rgb_image(rgb_full, side))],
                     answer=box_json,
                     solution="",
                     confidence=1.0,
@@ -1413,7 +1507,7 @@ def _collect_openimages_scale20k(
                         system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
                         user_text=prompt,
                         assistant_text="[]",
-                        images=[resize_rgb_image(rgb_full, side)],
+                        images=[encode_image_jpeg_bytes(resize_rgb_image(rgb_full, side))],
                         answer="[]",
                         solution="",
                         confidence=1.0,
@@ -1429,14 +1523,14 @@ def _collect_openimages_scale20k(
     gkeys_dense_collage: list[str] = []
     for idx in range(0, (len(collage_tiles) // 4) * 4, 4):
         quad = collage_tiles[idx : idx + 4]
-        canvas, c_boxes = build_dense_collage_2x2([(t[1], t[2]) for t in quad], cell_side=504)
+        canvas, c_boxes = build_dense_collage_2x2([(decode_row_image(t[1]), t[2]) for t in quad], cell_side=504)
         if not c_boxes or len(c_boxes) > 140:
             c_boxes = c_boxes[:140]
         if len(c_boxes) >= 8:
             present_cls = sorted({lbl for lbl, _ in c_boxes})
-            rows_dense_collage.append(
-                build_multiclass_detection_row(canvas, c_boxes, present_cls, source="openimages_dense_collage")
-            )
+            col_row = build_multiclass_detection_row(canvas, c_boxes, present_cls, source="openimages_dense_collage")
+            col_row["images"] = [encode_image_jpeg_bytes(im) for im in col_row["images"]]
+            rows_dense_collage.append(col_row)
             gkeys_dense_collage.append("collage_" + "_".join(t[0][:10] for t in quad))
 
     # Synthesize referring expressions with resumable JSONL cache (pre-seeded from extra_ref_cache if given).
@@ -1926,14 +2020,15 @@ def _collect_ocr_doc_rows(
             if collision is not None:
                 audit[f"dropped_{collision}"] += 1
                 continue
+            img_enc = encode_image_jpeg_bytes(img)
             if len(doc_replay_pool) < doc_pool_limit:
-                doc_replay_pool.append((sha, img))
+                doc_replay_pool.append((sha, img_enc))
             rows.append(
                 make_halo_row(
                     system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
                     user_text=q,
                     assistant_text=a,
-                    images=[img],
+                    images=[img_enc],
                     answer=a,
                     solution="",
                     confidence=1.0,
@@ -1976,7 +2071,7 @@ def _collect_ocr_doc_rows(
                         system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
                         user_text=q,
                         assistant_text=a,
-                        images=[img],
+                        images=[encode_image_jpeg_bytes(img)],
                         answer=a,
                         solution="",
                         confidence=1.0,
@@ -2220,7 +2315,7 @@ def _generate_frozen_self_replay(
                     )
                     for _, _, q in chunk
                 ]
-                nested_imgs = [[img] for _, img, _ in chunk]
+                nested_imgs = [[decode_row_image(img)] for _, img, _ in chunk]
                 inputs = processor(
                     text=rendered_texts,
                     images=nested_imgs,
@@ -2328,7 +2423,12 @@ def _filter_by_exact_token_length(
         ]
         rendered = processor.apply_chat_template(clean_msgs, add_generation_prompt=False, tokenize=False)
         if row["images"]:
-            enc = processor(text=[rendered], images=[row["images"]], add_special_tokens=False, return_tensors="pt")
+            enc = processor(
+                text=[rendered],
+                images=[[decode_row_image(im) for im in row["images"]]],
+                add_special_tokens=False,
+                return_tensors="pt",
+            )
         else:
             enc = tokenizer([rendered], add_special_tokens=False, return_tensors="pt")
         seq_len = int(enc["input_ids"].shape[1])
@@ -2419,6 +2519,7 @@ def _compute_format_and_count_audit(rows: list[dict[str, Any]]) -> dict[str, Any
 def _export_dataset_split(
     *,
     out_dir: Path,
+    work_dir: Path,
     train_rows: list[dict[str, Any]],
     test_rows: list[dict[str, Any]],
     args: argparse.Namespace,
@@ -2430,15 +2531,20 @@ def _export_dataset_split(
 ) -> dict[str, Any]:
     """Write ``hf_dataset/``, ``train.parquet``, ``test.parquet``, and ``dedup_audit.json`` to ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    encode_row_images(train_rows)
+    encode_row_images(test_rows)
+    arrow_tmp = work_dir / "_arrow_tmp" / out_dir.name
+    shutil.rmtree(arrow_tmp, ignore_errors=True)
     ds_dict = DatasetDict(
         {
-            "train": Dataset.from_list(train_rows, features=HALO_VLM_FEATURES),
-            "test": Dataset.from_list(test_rows, features=HALO_VLM_FEATURES),
+            "train": build_disk_backed_dataset(train_rows, HALO_VLM_FEATURES, cache_dir=arrow_tmp, tag="train"),
+            "test": build_disk_backed_dataset(test_rows, HALO_VLM_FEATURES, cache_dir=arrow_tmp, tag="test"),
         }
     )
-    ds_dict.save_to_disk(str(out_dir / "hf_dataset"))
-    ds_dict["train"].to_parquet(str(out_dir / "train.parquet"))
-    ds_dict["test"].to_parquet(str(out_dir / "test.parquet"))
+    ds_dict.save_to_disk(str(out_dir / "hf_dataset"), max_shard_size="500MB")
+    ds_dict["train"].to_parquet(str(out_dir / "train.parquet"), batch_size=256)
+    ds_dict["test"].to_parquet(str(out_dir / "test.parquet"), batch_size=256)
+    shutil.rmtree(arrow_tmp, ignore_errors=True)
 
     all_rows = train_rows + test_rows
     source_counts: dict[str, int] = defaultdict(int)
@@ -2554,78 +2660,98 @@ def main(argv: list[str] | None = None) -> None:
 
     stage_dir = work_dir / f"non_replay_stage_{args.dataset_profile}_{args.total_rows}_{args.ref_provider}_s{args.seed}"
     stage_audit_path = stage_dir / "audit.json"
-    stage_gkeys_path = stage_dir / "group_keys.json"
-    if stage_audit_path.is_file():
+    arrow_stage_cache = work_dir / "_arrow_tmp" / "stages"
+    if stage_audit_path.is_file() and (stage_dir / "rows" / "ds").is_dir():
         logger.info("Loading cached non-replay stage rows from %s", stage_dir)
-        non_replay_ds = load_from_disk(str(stage_dir / "rows"))
-        pool_ds = load_from_disk(str(stage_dir / "replay_pool"))
-        non_replay_rows = [non_replay_ds[i] for i in range(len(non_replay_ds))]
-        replay_image_pool = [(str(pool_ds[i]["sha"]), pool_ds[i]["image"]) for i in range(len(pool_ds))]
-        if stage_gkeys_path.is_file():
-            non_replay_gkeys = list(json.loads(stage_gkeys_path.read_text(encoding="utf-8")))
-        else:
-            non_replay_gkeys = [
-                compute_image_fingerprints(r["images"][0])[0] if r["images"] else f"nr_{i}"
-                for i, r in enumerate(non_replay_rows)
-            ]
+        non_replay_rows, non_replay_gkeys = _load_stage_rows(stage_dir / "rows")
+        replay_image_pool = _load_replay_pool(stage_dir / "replay_pool")
         with open(stage_audit_path, encoding="utf-8") as fh:
             for key, val in json.load(fh).items():
                 audit[key] = int(val)
     else:
+        sub_dir = stage_dir / "substages"
         if args.dataset_profile == "scale_20k":
-            pixmo_rows, pixmo_gkeys = _collect_pixmo_count_stratified(
-                target_n=n_pixmo_count,
-                side_candidates=SCALE20K_STANDARD_SIDES,
-                eval_index=eval_index,
-                phash_threshold=args.phash_threshold,
-                workers=args.api_workers,
-                audit=audit,
-                rng=rng,
-            )
+            if (sub_dir / "pixmo" / "ds").is_dir():
+                pixmo_rows, pixmo_gkeys = _load_stage_rows(sub_dir / "pixmo")
+                logger.info("Resumed cached PixMo stage: %d rows", len(pixmo_rows))
+            else:
+                pixmo_rows, pixmo_gkeys = _collect_pixmo_count_stratified(
+                    target_n=n_pixmo_count,
+                    side_candidates=SCALE20K_STANDARD_SIDES,
+                    eval_index=eval_index,
+                    phash_threshold=args.phash_threshold,
+                    workers=args.api_workers,
+                    audit=audit,
+                    rng=rng,
+                )
+                _save_stage_rows(pixmo_rows, pixmo_gkeys, sub_dir / "pixmo", arrow_stage_cache)
+
             count_shortfall = max(0, n_pixmo_count - len(pixmo_rows))
-            openimages_rows, oi_gkeys, oi_replay_pool = _collect_openimages_scale20k(
-                n_dense_native=n_dense_native,
-                n_dense_crop=n_dense_crop,
-                n_dense_collage=n_dense_collage,
-                n_dense_rot=n_dense_rot,
-                n_det=n_det,
-                n_absent=n_absent,
-                n_ref=n_ref,
-                n_count_boxes=n_count_boxes + count_shortfall,
-                replay_pool_limit=max(16, int(math.ceil(max(n_replay_open_vqa, n_replay_vis_mcq) * 1.4)) + 32),
-                eval_index=eval_index,
-                phash_threshold=args.phash_threshold,
-                ref_provider=args.ref_provider,
-                ref_model=args.ref_model,
-                api_workers=args.api_workers,
-                ref_cache_path=work_dir / f"openimages_ref_{args.ref_provider}.jsonl",
-                extra_ref_cache=Path(args.extra_ref_cache) if args.extra_ref_cache else None,
-                audit=audit,
-                rng=rng,
-            )
-            ocr_rows, doc_replay_pool = _collect_ocr_doc_rows(
-                n_docmatix=n_ocr_total // 2,
-                n_finevision=n_ocr_total - (n_ocr_total // 2),
-                max_image_side=args.max_image_side,
-                eval_index=eval_index,
-                phash_threshold=args.phash_threshold,
-                audit=audit,
-                side_candidates=SCALE20K_STANDARD_SIDES,
-                doc_pool_limit=800,
-                rng=rng,
-            )
-            ocr_gkeys = [compute_image_fingerprints(r["images"][0])[0] for r in ocr_rows]
+            if (sub_dir / "openimages" / "ds").is_dir() and (sub_dir / "oi_replay_pool" / "ds").is_dir():
+                openimages_rows, oi_gkeys = _load_stage_rows(sub_dir / "openimages")
+                oi_replay_pool = _load_replay_pool(sub_dir / "oi_replay_pool")
+                logger.info("Resumed cached OpenImages stage: %d rows, %d pool", len(openimages_rows), len(oi_replay_pool))
+            else:
+                openimages_rows, oi_gkeys, oi_replay_pool = _collect_openimages_scale20k(
+                    n_dense_native=n_dense_native,
+                    n_dense_crop=n_dense_crop,
+                    n_dense_collage=n_dense_collage,
+                    n_dense_rot=n_dense_rot,
+                    n_det=n_det,
+                    n_absent=n_absent,
+                    n_ref=n_ref,
+                    n_count_boxes=n_count_boxes + count_shortfall,
+                    replay_pool_limit=max(16, int(math.ceil(max(n_replay_open_vqa, n_replay_vis_mcq) * 1.4)) + 32),
+                    eval_index=eval_index,
+                    phash_threshold=args.phash_threshold,
+                    ref_provider=args.ref_provider,
+                    ref_model=args.ref_model,
+                    api_workers=args.api_workers,
+                    ref_cache_path=work_dir / f"openimages_ref_{args.ref_provider}.jsonl",
+                    extra_ref_cache=Path(args.extra_ref_cache) if args.extra_ref_cache else None,
+                    audit=audit,
+                    rng=rng,
+                )
+                _save_stage_rows(openimages_rows, oi_gkeys, sub_dir / "openimages", arrow_stage_cache)
+                _save_replay_pool(oi_replay_pool, sub_dir / "oi_replay_pool", arrow_stage_cache)
+
+            if (sub_dir / "ocr" / "ds").is_dir() and (sub_dir / "doc_replay_pool" / "ds").is_dir():
+                ocr_rows, ocr_gkeys = _load_stage_rows(sub_dir / "ocr")
+                doc_replay_pool = _load_replay_pool(sub_dir / "doc_replay_pool")
+                logger.info("Resumed cached OCR stage: %d rows, %d pool", len(ocr_rows), len(doc_replay_pool))
+            else:
+                ocr_rows, doc_replay_pool = _collect_ocr_doc_rows(
+                    n_docmatix=n_ocr_total // 2,
+                    n_finevision=n_ocr_total - (n_ocr_total // 2),
+                    max_image_side=args.max_image_side,
+                    eval_index=eval_index,
+                    phash_threshold=args.phash_threshold,
+                    audit=audit,
+                    side_candidates=SCALE20K_STANDARD_SIDES,
+                    doc_pool_limit=800,
+                    rng=rng,
+                )
+                ocr_gkeys = [compute_image_fingerprints(decode_row_image(r["images"][0]))[0] for r in ocr_rows]
+                _save_stage_rows(ocr_rows, ocr_gkeys, sub_dir / "ocr", arrow_stage_cache)
+                _save_replay_pool(doc_replay_pool, sub_dir / "doc_replay_pool", arrow_stage_cache)
+
             replay_image_pool = oi_replay_pool + doc_replay_pool
-            vis_qa_rows, vis_qa_gkeys = _collect_visual_qa_replay_rows(
-                n_mcq=n_replay_vis_mcq,
-                n_yesno_short=n_replay_yesno_short,
-                image_pool=replay_image_pool,
-                ref_provider=args.ref_provider,
-                ref_model=args.ref_model,
-                api_workers=args.api_workers,
-                cache_path=work_dir / f"visual_qa_bundle_{args.ref_provider}.jsonl",
-                rng=rng,
-            )
+            if (sub_dir / "vis_qa" / "ds").is_dir():
+                vis_qa_rows, vis_qa_gkeys = _load_stage_rows(sub_dir / "vis_qa")
+                logger.info("Resumed cached Visual QA stage: %d rows", len(vis_qa_rows))
+            else:
+                vis_qa_rows, vis_qa_gkeys = _collect_visual_qa_replay_rows(
+                    n_mcq=n_replay_vis_mcq,
+                    n_yesno_short=n_replay_yesno_short,
+                    image_pool=replay_image_pool,
+                    ref_provider=args.ref_provider,
+                    ref_model=args.ref_model,
+                    api_workers=args.api_workers,
+                    cache_path=work_dir / f"visual_qa_bundle_{args.ref_provider}.jsonl",
+                    rng=rng,
+                )
+                _save_stage_rows(vis_qa_rows, vis_qa_gkeys, sub_dir / "vis_qa", arrow_stage_cache)
+
             non_replay_rows = pixmo_rows + openimages_rows + ocr_rows + vis_qa_rows
             non_replay_gkeys = pixmo_gkeys + oi_gkeys + ocr_gkeys + vis_qa_gkeys
         else:
@@ -2663,18 +2789,15 @@ def main(argv: list[str] | None = None) -> None:
                 audit=audit,
             )
             non_replay_rows = pixmo_rows + openimages_rows + ocr_rows
-            non_replay_gkeys = [compute_image_fingerprints(r["images"][0])[0] for r in non_replay_rows]
+            non_replay_gkeys = [compute_image_fingerprints(decode_row_image(r["images"][0]))[0] for r in non_replay_rows]
             replay_image_pool = oi_replay_pool + doc_replay_pool
 
         stage_dir.mkdir(parents=True, exist_ok=True)
-        Dataset.from_list(non_replay_rows, features=HALO_VLM_FEATURES).save_to_disk(str(stage_dir / "rows"))
-        pool_features = Features({"sha": Value("string"), "image": HFImage()})
-        Dataset.from_list(
-            [{"sha": sha, "image": img} for sha, img in replay_image_pool], features=pool_features
-        ).save_to_disk(str(stage_dir / "replay_pool"))
-        stage_gkeys_path.write_text(json.dumps(non_replay_gkeys), encoding="utf-8")
+        _save_stage_rows(non_replay_rows, non_replay_gkeys, stage_dir / "rows", arrow_stage_cache)
+        _save_replay_pool(replay_image_pool, stage_dir / "replay_pool", arrow_stage_cache)
         with open(stage_audit_path, "w", encoding="utf-8") as fh:
             json.dump(dict(audit), fh, indent=2)
+        shutil.rmtree(arrow_stage_cache, ignore_errors=True)
         logger.info("Cached %d non-replay rows and %d replay pool images to %s", len(non_replay_rows), len(replay_image_pool), stage_dir)
 
     replay_rows: list[dict[str, Any]] = []
@@ -2719,7 +2842,7 @@ def main(argv: list[str] | None = None) -> None:
     for row, gkey in zip(filtered_rows, filtered_gkeys, strict=True):
         collided = False
         for img in row["images"]:
-            sha, dh, ph = compute_image_fingerprints(img)
+            sha, dh, ph = compute_image_fingerprints(decode_row_image(img))
             if eval_index.check_collision(sha, dh, ph, threshold=args.phash_threshold) is not None:
                 collided = True
                 break
@@ -2734,7 +2857,7 @@ def main(argv: list[str] | None = None) -> None:
     verified_collisions = 0
     for row in filtered_rows:
         for img in row["images"]:
-            sha, dh, ph = compute_image_fingerprints(img)
+            sha, dh, ph = compute_image_fingerprints(decode_row_image(img))
             if eval_index.check_collision(sha, dh, ph, threshold=args.phash_threshold) is not None:
                 verified_collisions += 1
     if verified_collisions > 0:
@@ -2766,6 +2889,7 @@ def main(argv: list[str] | None = None) -> None:
     elapsed = time.perf_counter() - t0
     audit_report = _export_dataset_split(
         out_dir=out_dir,
+        work_dir=work_dir,
         train_rows=train_rows,
         test_rows=test_rows,
         args=args,
@@ -2789,6 +2913,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         slice_audit = _export_dataset_split(
             out_dir=slice_dir,
+            work_dir=work_dir,
             train_rows=s_train,
             test_rows=s_test,
             args=args,

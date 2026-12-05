@@ -162,6 +162,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Skip SAM 3 inference and build KLAL maps purely from GT boxes (for fast dry-runs).",
     )
+    parser.add_argument(
+        "--unveil_presence_override",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Override SAM 3 global presence_logits on positive-GT KLAL rows (UNVEIL sigma(p)=1) to avoid false vetoes.",
+    )
     return parser.parse_args(argv)
 
 
@@ -317,6 +323,13 @@ def _verify_collator_key_roundtrip(
     return hit_rate
 
 
+def _override_sam3_presence_for_positive_gt(outputs: Any, *, enabled: bool) -> Any:
+    """Disable SAM 3 global presence veto (UNVEIL sigma(p)=1) on rows guaranteed to have >=1 GT box."""
+    if enabled and getattr(outputs, "presence_logits", None) is not None:
+        outputs.presence_logits = None
+    return outputs
+
+
 def _extract_klal_and_concept_targets(
     klal_items: list[dict[str, Any]],
     unique_concepts: list[str],
@@ -328,6 +341,7 @@ def _extract_klal_and_concept_targets(
     precompute_concepts: bool,
     device: torch.device,
     dtype: torch.dtype,
+    unveil_presence_override: bool = True,
 ) -> tuple[
     torch.Tensor,
     dict[str, int],
@@ -401,6 +415,7 @@ def _extract_klal_and_concept_targets(
                 if "pixel_values" in inputs:
                     inputs["pixel_values"] = inputs["pixel_values"].to(dtype=dtype)
                 outputs = sam_model(**inputs)
+                _override_sam3_presence_for_positive_gt(outputs, enabled=unveil_presence_override)
                 sam_results = sam_processor.post_process_instance_segmentation(
                     outputs, threshold=0.20, mask_threshold=0.50, target_sizes=target_sizes
                 )
@@ -1150,6 +1165,7 @@ def main(argv: list[str] | None = None) -> None:
             precompute_concepts=args.precompute_concept_targets,
             device=device,
             dtype=dtype,
+            unveil_presence_override=args.unveil_presence_override,
         )
     )
 
