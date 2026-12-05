@@ -5,15 +5,18 @@ build-backend = "hatchling.build"
 [project]
 name = "eval-dashboard"
 version = "0.1.0"
-description = "Two-page evaluation comparison and failure-mode explorer for Halo Competition VLM benchmarks."
+description = "Evaluation comparison, failure-mode explorer, and experiment graph console for Halo Competition VLM benchmarks."
 requires-python = ">=3.12"
 dependencies = [
+    "pydantic>=2.10.0,<3.0.0",
+    "pyyaml>=6.0.2,<7.0.0",
     "starlette>=0.46.0,<1.0.0",
     "uvicorn>=0.34.0,<1.0.0",
 ]
 
 [project.scripts]
 eval-dashboard = "eval_dashboard.cli:main"
+expctl = "eval_dashboard.expctl:main"
 
 [dependency-groups]
 dev = [

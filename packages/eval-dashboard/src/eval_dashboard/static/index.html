@@ -28,6 +28,9 @@
       <button id="nav-detail" class="nav-tab" data-page="detail" type="button">
         2. Dataset Deep-Dive &amp; Failure Modes
       </button>
+      <button id="nav-experiments" class="nav-tab" data-page="experiments" type="button" hidden>
+        3. Experiments Graph
+      </button>
     </nav>
 
     <div class="masthead-actions">
@@ -203,8 +206,101 @@
         </div>
       </section>
     </section>
+
+    <!-- ==================== PAGE 3: EXPERIMENTS GRAPH ==================== -->
+    <section id="page-experiments" class="page-view" hidden>
+      <div id="exp-empty-state" class="panel empty-panel" hidden>
+        <h2>No experiment graph configured</h2>
+        <p id="exp-empty-msg">Pass <code>--experiments-dir experiments</code> (containing <code>project.yaml</code>) to enable Tab 3.</p>
+      </div>
+
+      <div id="exp-workspace" class="exp-workspace" hidden>
+        <section class="panel exp-toolbar-panel">
+          <div class="exp-toolbar-row">
+            <div class="exp-segmented" role="group" aria-label="Experiment graph view">
+              <button class="exp-view-btn is-active" data-view="research" type="button">Research Graph</button>
+              <button class="exp-view-btn" data-view="genealogy" type="button">Model Genealogy</button>
+              <button class="exp-view-btn" data-view="state" type="button">Project State</button>
+            </div>
+
+            <div class="exp-search-wrap">
+              <input id="exp-search-input" class="search-input exp-search-input" type="search" placeholder="Search E###, D##, alias (B2+B5), insight… [/]" autocomplete="off" />
+              <div id="exp-search-results" class="exp-search-results" hidden></div>
+            </div>
+
+            <div class="exp-filters">
+              <label class="inline-select">
+                <span>Model</span>
+                <select id="exp-filter-model"></select>
+              </label>
+              <label class="inline-select">
+                <span>Eval</span>
+                <select id="exp-filter-eval"></select>
+              </label>
+              <label class="inline-check">
+                <input id="exp-toggle-planned" type="checkbox" checked />
+                <span>Planned</span>
+              </label>
+              <label class="inline-check">
+                <input id="exp-toggle-probes" type="checkbox" checked />
+                <span>Probes</span>
+              </label>
+              <button id="exp-btn-collapse-all" class="btn btn-ghost btn-xs" type="button" title="Collapse all directions">Collapse</button>
+              <button id="exp-btn-expand-all" class="btn btn-ghost btn-xs" type="button" title="Expand all directions">Expand</button>
+              <button id="exp-btn-fit" class="btn btn-secondary btn-xs" type="button" title="Fit graph in view">Fit</button>
+              <button id="exp-btn-clear-focus" class="btn btn-ghost btn-xs" type="button" hidden>Clear Cone</button>
+            </div>
+          </div>
+
+          <div id="exp-frontier-strip" class="exp-frontier-strip"></div>
+          <div id="exp-validation-banner" class="exp-validation-banner" hidden></div>
+        </section>
+
+        <div id="exp-split" class="exp-split">
+          <section id="exp-graph-wrap" class="panel exp-graph-panel">
+            <div class="exp-canvas-tools">
+              <button id="exp-zoom-in" class="btn btn-secondary btn-xs mono" type="button" title="Zoom in">+</button>
+              <button id="exp-zoom-out" class="btn btn-secondary btn-xs mono" type="button" title="Zoom out">−</button>
+              <button id="exp-zoom-reset" class="btn btn-secondary btn-xs mono" type="button" title="Fit to viewport">1:1</button>
+              <span id="exp-canvas-meta" class="mono exp-canvas-meta"></span>
+            </div>
+            <div id="exp-canvas-viewport" class="exp-canvas-viewport">
+              <div id="exp-canvas-stage" class="exp-canvas-stage">
+                <svg id="exp-edges-svg" class="exp-edges-svg"></svg>
+                <div id="exp-nodes-layer" class="exp-nodes-layer"></div>
+              </div>
+            </div>
+            <div id="exp-legend" class="exp-legend"></div>
+          </section>
+
+          <section id="exp-state-wrap" class="panel exp-state-panel" hidden>
+            <div id="exp-state-body" class="md-body"></div>
+          </section>
+
+          <aside id="exp-inspector" class="panel exp-inspector">
+            <div class="exp-inspector-empty">
+              Select a node, direction, or edge to inspect its hypothesis, protocol, bound metrics, and notes.
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
   </main>
 
+  <div id="doc-drawer-backdrop" class="doc-drawer-backdrop" hidden></div>
+  <aside id="doc-drawer" class="doc-drawer" hidden aria-label="Research note viewer">
+    <div class="doc-drawer-head">
+      <div>
+        <div id="doc-drawer-title" class="doc-drawer-title">Research Note</div>
+        <div id="doc-drawer-path" class="doc-drawer-path mono"></div>
+      </div>
+      <button id="doc-drawer-close" class="btn btn-ghost btn-xs" type="button" title="Close (Esc)">✕ Close</button>
+    </div>
+    <div id="doc-drawer-body" class="doc-drawer-body md-body"></div>
+  </aside>
+
+  <script src="/static/vendor/elk.bundled.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/experiments.js"></script>
 </body>
 </html>

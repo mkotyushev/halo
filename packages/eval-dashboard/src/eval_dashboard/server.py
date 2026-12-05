@@ -1,4 +1,4 @@
-"""Starlette ASGI server and JSON API for the two-page Halo evaluation dashboard."""
+"""Starlette ASGI server and JSON API for the Halo evaluation and experiment-graph dashboard."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from starlette.staticfiles import StaticFiles
 
 from eval_dashboard.catalog import TASK_BY_ID, TIER_GROUPS, active_task_specs
 from eval_dashboard.diagnostics import analyze_run_on_task, compute_cross_model_diff, query_task_samples
+from eval_dashboard.experiments_store import ExperimentGraphRepository
 from eval_dashboard.loader import EvalRunRepository
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -45,13 +46,43 @@ def _serialize_run_summary(repo: EvalRunRepository) -> list[dict[str, Any]]:
     return rows
 
 
+def _resolve_doc_target(rel_path: str, roots: list[Path]) -> Path | None:
+    cleaned = rel_path.lstrip("/").replace("\\", "/")
+    for root in roots:
+        resolved_root = root.resolve()
+        candidates = [resolved_root / cleaned]
+        prefix = f"{resolved_root.name}/"
+        if cleaned.startswith(prefix):
+            candidates.append(resolved_root / cleaned[len(prefix) :])
+        for cand in candidates:
+            target = cand.resolve()
+            if resolved_root in target.parents and target.is_file():
+                return target
+    return None
+
+
 def create_app(
     *,
     runs_dir: Path,
     media_dir: Path | None = None,
+    experiments_dir: Path | None = None,
+    diagnostics_dir: Path | None = None,
+    notes_dir: Path | None = None,
 ) -> Starlette:
-    """Build the Starlette ASGI app serving the two-page evaluation dashboard."""
+    """Build the Starlette ASGI app serving the evaluation and experiment-graph dashboard."""
     repo = EvalRunRepository(runs_dir=runs_dir, media_dir=media_dir)
+    exp_repo = ExperimentGraphRepository(
+        experiments_dir=experiments_dir,
+        eval_repo=repo,
+        diagnostics_dir=diagnostics_dir,
+        notes_dir=notes_dir,
+    )
+
+    doc_roots: list[Path] = []
+    if notes_dir is not None and notes_dir.is_dir():
+        doc_roots.append(notes_dir)
+    if experiments_dir is not None and experiments_dir.is_dir():
+        doc_roots.append(experiments_dir)
 
     async def index(_: Request) -> Response:
         return FileResponse(_STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
@@ -64,10 +95,20 @@ def create_app(
             {**g, "tasks": [t for t in g["tasks"] if t in active_ids]}
             for g in TIER_GROUPS
         ]
+        pinned_runs = [
+            binding.run_id
+            for node in exp_repo.nodes
+            if node.pin_in_overview
+            for binding in node.eval_runs
+            if binding.run_id in repo.runs_by_id
+        ]
         return JSONResponse(
             {
                 "runs_dir": str(repo.runs_dir),
                 "has_media": bool(repo.media_manifest),
+                "has_experiments": exp_repo.available,
+                "run_to_experiment": exp_repo.run_to_experiment,
+                "pinned_run_ids": pinned_runs,
                 "tasks": [asdict(spec) for spec in specs],
                 "task_order": [spec.id for spec in specs],
                 "tier_groups": tier_groups,
@@ -78,12 +119,31 @@ def create_app(
 
     async def post_reload(_: Request) -> JSONResponse:
         repo.reload()
+        exp_repo.reload()
         return JSONResponse(
             {
                 "status": "reloaded",
                 "num_runs": len(repo.runs),
                 "has_media": bool(repo.media_manifest),
+                "has_experiments": exp_repo.available,
+                "num_experiments": len(exp_repo.nodes),
             },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def get_experiments(_: Request) -> JSONResponse:
+        return JSONResponse(exp_repo.serialize_payload(), headers={"Cache-Control": "no-store"})
+
+    async def get_doc(request: Request) -> JSONResponse:
+        if not doc_roots:
+            return JSONResponse({"error": "Notes directory not configured"}, status_code=404)
+        rel_path = request.path_params["rel_path"]
+        target = _resolve_doc_target(rel_path, doc_roots)
+        if target is None:
+            return JSONResponse({"error": f"Document not found: {rel_path}"}, status_code=404)
+        text = target.read_text(encoding="utf-8-sig")
+        return JSONResponse(
+            {"path": rel_path, "name": target.name, "content": text},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -168,6 +228,8 @@ def create_app(
         routes=[
             Route("/", index, methods=["GET"]),
             Route("/api/overview", get_overview, methods=["GET"]),
+            Route("/api/experiments", get_experiments, methods=["GET"]),
+            Route("/api/docs/{rel_path:path}", get_doc, methods=["GET"]),
             Route("/api/reload", post_reload, methods=["POST"]),
             Route("/api/dataset/{task_id}", get_dataset_detail, methods=["GET"]),
             Route("/api/dataset/{task_id}/samples", get_dataset_samples, methods=["GET"]),

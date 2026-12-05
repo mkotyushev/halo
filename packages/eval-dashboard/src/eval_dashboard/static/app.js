@@ -7,6 +7,7 @@
     overview: null,
     page: "overview",
     activeTask: "refcoco_m",
+    activeExperiment: null,
     visibleRunIds: new Set(),
     baselineId: null,
     focusRunId: null,
@@ -71,7 +72,12 @@
   }
 
   function syncUrlHash() {
-    const hash = state.page === "detail" ? `#detail/${state.activeTask}` : "#overview";
+    let hash = "#overview";
+    if (state.page === "detail") {
+      hash = `#detail/${state.activeTask}`;
+    } else if (state.page === "experiments") {
+      hash = state.activeExperiment ? `#experiments/${state.activeExperiment}` : "#experiments";
+    }
     if (window.location.hash !== hash) {
       history.replaceState(null, "", hash);
     }
@@ -85,26 +91,42 @@
       if (taskId) state.activeTask = taskId;
     } else if (h === "#detail") {
       state.page = "detail";
+    } else if (h.startsWith("#experiments/")) {
+      state.page = "experiments";
+      state.activeExperiment = h.slice("#experiments/".length) || null;
+    } else if (h === "#experiments") {
+      state.page = "experiments";
+      state.activeExperiment = null;
     } else {
       state.page = "overview";
     }
   }
 
-  function setPage(page, taskId = null) {
+  function setPage(page, arg = null) {
     state.page = page;
-    if (taskId) {
-      state.activeTask = taskId;
+    if (page === "detail" && arg) {
+      state.activeTask = arg;
       state.sampleFilters.offset = 0;
       state.sampleFilters.stratum = "all";
       state.sampleFilters.quadrant = "all";
+    } else if (page === "experiments" && arg !== undefined) {
+      state.activeExperiment = arg;
     }
     $("nav-overview").classList.toggle("is-active", page === "overview");
     $("nav-detail").classList.toggle("is-active", page === "detail");
+    const navExp = $("nav-experiments");
+    if (navExp) navExp.classList.toggle("is-active", page === "experiments");
     $("page-overview").hidden = page !== "overview";
     $("page-detail").hidden = page !== "detail";
+    const pageExp = $("page-experiments");
+    if (pageExp) pageExp.hidden = page !== "experiments";
     syncUrlHash();
     if (page === "detail") {
       loadDatasetDetail();
+    } else if (page === "experiments") {
+      if (window.HaloExperiments) {
+        window.HaloExperiments.activate(state.activeExperiment);
+      }
     } else {
       renderOverview();
     }
@@ -119,10 +141,15 @@
     $("meta-runs-count").textContent = `${runs.length} run${runs.length === 1 ? "" : "s"} · ${data.tasks.length} datasets`;
     $("meta-runs-dir").textContent = data.runs_dir || "";
 
-    if (!runs.length) {
+    const navExp = $("nav-experiments");
+    if (navExp) navExp.hidden = !data.has_experiments;
+
+    if (!runs.length && !data.has_experiments) {
       $("empty-state").hidden = false;
       $("page-overview").hidden = true;
       $("page-detail").hidden = true;
+      const pageExp = $("page-experiments");
+      if (pageExp) pageExp.hidden = true;
       return;
     }
     $("empty-state").hidden = true;
@@ -130,27 +157,40 @@
     // Preserve selections across reloads; initialize cleanly on first load.
     const validIds = new Set(runs.map((r) => r.run_id));
     if (!state.visibleRunIds.size) {
-      runs.forEach((r) => state.visibleRunIds.add(r.run_id));
+      const pinned = (data.pinned_run_ids || []).filter((id) => validIds.has(id));
+      const initial = pinned.length ? pinned : runs.map((r) => r.run_id);
+      initial.forEach((id) => state.visibleRunIds.add(id));
     } else {
       for (const id of [...state.visibleRunIds]) {
         if (!validIds.has(id)) state.visibleRunIds.delete(id);
       }
-      runs.forEach((r) => {
-        if (!state.visibleRunIds.size) state.visibleRunIds.add(r.run_id);
-      });
+      if (!state.visibleRunIds.size) {
+        runs.forEach((r) => state.visibleRunIds.add(r.run_id));
+      }
     }
-    if (!state.baselineId || !validIds.has(state.baselineId)) {
-      state.baselineId = runs[0].run_id;
-    }
-    if (!state.focusRunId || !validIds.has(state.focusRunId)) {
-      state.focusRunId = runs[0].run_id;
-    }
-    if (!state.compareRunId || !validIds.has(state.compareRunId) || state.compareRunId === state.focusRunId) {
-      state.compareRunId = runs.length > 1 ? runs.find((r) => r.run_id !== state.focusRunId)?.run_id || "" : "";
+    if (runs.length) {
+      if (!state.baselineId || !validIds.has(state.baselineId)) {
+        state.baselineId = runs[0].run_id;
+      }
+      if (!state.focusRunId || !validIds.has(state.focusRunId)) {
+        state.focusRunId = runs[0].run_id;
+      }
+      if (!state.compareRunId || !validIds.has(state.compareRunId) || state.compareRunId === state.focusRunId) {
+        state.compareRunId = runs.length > 1 ? runs.find((r) => r.run_id !== state.focusRunId)?.run_id || "" : "";
+      }
     }
 
     populateRunSelects();
-    setPage(state.page, state.page === "detail" ? state.activeTask : null);
+    if (state.page === "experiments" && !data.has_experiments) {
+      state.page = "overview";
+    }
+    const pageArg =
+      state.page === "detail"
+        ? state.activeTask
+        : state.page === "experiments"
+          ? state.activeExperiment
+          : null;
+    setPage(state.page, pageArg);
   }
 
   function populateRunSelects() {
@@ -186,22 +226,35 @@
 
   function renderModelPills() {
     const container = $("model-pills");
+    const runToExp = (state.overview && state.overview.run_to_experiment) || {};
     container.innerHTML = state.overview.runs
       .map((r) => {
         const active = state.visibleRunIds.has(r.run_id);
         const thinkTag = r.thinking_enabled
           ? `<span class="pill-tag think-on">THINK${r.reasoning_effort ? ":" + esc(r.reasoning_effort) : ""}</span>`
           : `<span class="pill-tag">NO-THINK</span>`;
+        const expInfo = runToExp[r.run_id];
+        const expJump = expInfo
+          ? `<span class="pill-tag pill-exp-jump mono" data-exp-id="${esc(expInfo.id)}" title="Open ${esc(expInfo.id)} in Experiments Graph">${esc(expInfo.id)} ↗</span>`
+          : "";
         return `
           <button class="model-pill ${active ? "" : "is-muted"}" data-run-id="${esc(r.run_id)}" type="button">
             <span class="model-swatch" style="background:${esc(r.color)}"></span>
             <span>${esc(r.label)}</span>
+            ${expJump}
             ${thinkTag}
             <span class="pill-tag">${esc(r.backend.toUpperCase())}</span>
             <span class="pill-tag mono">${fmtDuration(r.elapsed_seconds)}</span>
           </button>`;
       })
       .join("");
+
+    container.querySelectorAll(".pill-exp-jump").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        setPage("experiments", el.dataset.expId);
+      });
+    });
 
     container.querySelectorAll(".model-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1185,6 +1238,10 @@
   function initEvents() {
     $("nav-overview").addEventListener("click", () => setPage("overview"));
     $("nav-detail").addEventListener("click", () => setPage("detail", state.activeTask));
+    const navExp = $("nav-experiments");
+    if (navExp) {
+      navExp.addEventListener("click", () => setPage("experiments", state.activeExperiment));
+    }
 
     $("baseline-select").addEventListener("change", (ev) => {
       state.baselineId = ev.target.value;
@@ -1263,6 +1320,9 @@
     $("btn-reload").addEventListener("click", async () => {
       await fetch("/api/reload", { method: "POST" });
       await loadOverview();
+      if (window.HaloExperiments) {
+        await window.HaloExperiments.reload();
+      }
     });
 
     const themeBtn = $("btn-theme");
@@ -1278,9 +1338,65 @@
 
     window.addEventListener("hashchange", () => {
       readUrlHash();
-      setPage(state.page, state.page === "detail" ? state.activeTask : null);
+      const arg =
+        state.page === "detail"
+          ? state.activeTask
+          : state.page === "experiments"
+            ? state.activeExperiment
+            : null;
+      setPage(state.page, arg);
     });
   }
+
+  window.HaloDashboard = {
+    getOverview: () => state.overview,
+    isRunVisible: (runId) => state.visibleRunIds.has(runId),
+    togglePinRuns: (runIds) => {
+      if (!state.overview) return false;
+      const valid = new Set(state.overview.runs.map((r) => r.run_id));
+      const ids = runIds.filter((id) => valid.has(id));
+      if (!ids.length) return false;
+      const allActive = ids.every((id) => state.visibleRunIds.has(id));
+      if (allActive && state.visibleRunIds.size > ids.length) {
+        ids.forEach((id) => state.visibleRunIds.delete(id));
+        return false;
+      }
+      ids.forEach((id) => state.visibleRunIds.add(id));
+      return true;
+    },
+    openOverviewWithRuns: (runIds, baselineRunId = null) => {
+      if (!state.overview) return;
+      const valid = new Set(state.overview.runs.map((r) => r.run_id));
+      const ids = runIds.filter((id) => valid.has(id));
+      if (ids.length) {
+        state.visibleRunIds = new Set(ids);
+      }
+      if (baselineRunId && valid.has(baselineRunId)) {
+        state.baselineId = baselineRunId;
+        state.visibleRunIds.add(baselineRunId);
+      }
+      populateRunSelects();
+      setPage("overview");
+    },
+    openDatasetDeepDive: (taskId, focusRunId = null, compareRunId = null) => {
+      if (!state.overview) return;
+      const valid = new Set(state.overview.runs.map((r) => r.run_id));
+      if (focusRunId && valid.has(focusRunId)) {
+        state.focusRunId = focusRunId;
+      }
+      if (compareRunId && valid.has(compareRunId) && compareRunId !== state.focusRunId) {
+        state.compareRunId = compareRunId;
+      }
+      populateRunSelects();
+      setPage("detail", taskId);
+    },
+    setExperimentHash: (expId) => {
+      state.activeExperiment = expId || null;
+      if (state.page === "experiments") {
+        syncUrlHash();
+      }
+    },
+  };
 
   readUrlHash();
   initEvents();
