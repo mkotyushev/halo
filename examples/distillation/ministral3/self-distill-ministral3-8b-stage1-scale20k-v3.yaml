@@ -58,11 +58,14 @@ max_length: 4096
 packing: false
 weight_decay: 0.01
 
-# --- Eval, Save & Logging ---
+# --- Eval, Save & Logging (4x stratified val evals & checkpoints at ~0.5, 1.0, 1.5, 2.0 epochs) ---
 output_dir: checkpoints/stage1-scale20k-v3-b2-b5
 overwrite_output_dir: true
-eval_strategy: epoch
-save_strategy: epoch
+eval_strategy: steps
+eval_steps: 317
+save_strategy: steps
+save_steps: 317
+save_total_limit: 3
 save_only_model: true
 logging_steps: 10
 logging_first_step: true
