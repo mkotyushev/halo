@@ -27,14 +27,12 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Stashed on a patched head forward so a second application preserves the unpatched class's signature.
 _UNPATCHED_FORWARD_ATTR = "_halo_lce_unpatched_forward"
-# The effective Liger config the classes were patched with, stamped run-scoped on ``model.config`` for the
-# post-load TRL flag reconciliation and shared-wrapper gating to read back.
-LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
+# Matches ``dispatch.LIGER_APPLIED_CONFIG_ATTR`` without a circular import from dispatch.
+_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
 
 
-def fused_loss_applied(model_config) -> bool:
-    """Whether the classes were patched with ``fused_linear_cross_entropy`` on."""
-    applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
+def _has_applied_flce(model_config) -> bool:
+    applied = getattr(model_config, _APPLIED_CONFIG_ATTR, None) or {}
     return bool(applied.get("fused_linear_cross_entropy"))
 
 
@@ -252,7 +250,7 @@ def build_lce_forward(
 
     @takes_legacy_cache_names
     def lce_forward(self, *args, **kwargs):
-        if require_applied_flag and unpatched is not None and not fused_loss_applied(self.config):
+        if require_applied_flag and unpatched is not None and not _has_applied_flce(self.config):
             return unpatched(self, *args, **kwargs)
         if args:
             bound = signature.bind(self, *args, **kwargs)
