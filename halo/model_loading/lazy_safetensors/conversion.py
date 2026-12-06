@@ -23,7 +23,13 @@ from transformers.core_model_loading import (
 )
 from transformers.integrations.mxfp4 import Mxfp4Dequantize, convert_moe_packed_tensors
 
+from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 from halo.model_loading.checkpoint_keys import CheckpointKeyPlan, ConversionGroup, is_expert_bank_merge
+
+# Mistral 3/4 static activation scales dropped during bf16/fp32 training (matches fp8_dequant.py).
+STATIC_FP8_ACTIVATION_SCALE_PATTERN = r"(?:_activation_scale|\.activation_scale)$"
+# Bound fp32 dequant scratch to ~64 MiB (L2-resident on Hopper/Blackwell) instead of allocating a full-bank fp32 copy.
+_FP8_DEQUANT_CHUNK_ELEMS = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -227,6 +233,94 @@ def mxfp4_dequantize_conversions() -> list[WeightConverter]:
         )
         for proj in MXFP4_PROJECTIONS
     ]
+
+
+def dequantize_static_fp8(weight: torch.Tensor, scale: torch.Tensor, name: str) -> torch.Tensor:
+    """Dequantize a static ``float8_e4m3fn`` weight by its scalar or per-expert ``scale`` in fp32, rounded once to
+    bf16 (bit-identical to ``convert_mistral4_bf16.py``). Large tensors decode in ~64 MiB fp32 chunks along dim 0."""
+    if weight.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"Static FP8 decode for {name!r}: expected float8_e4m3fn weight, got {weight.dtype} {tuple(weight.shape)}."
+        )
+    scale_f32 = scale.squeeze().float()
+    if scale_f32.numel() == 1:
+        if weight.dim() == 0 or weight.numel() <= _FP8_DEQUANT_CHUNK_ELEMS:
+            return (weight.float() * scale_f32).to(torch.bfloat16)
+        out = torch.empty(weight.shape, dtype=torch.bfloat16, device=weight.device)
+        row_numel = max(1, weight.numel() // max(1, weight.shape[0]))
+        step = max(1, _FP8_DEQUANT_CHUNK_ELEMS // row_numel)
+        for start in range(0, weight.shape[0], step):
+            end = min(start + step, weight.shape[0])
+            chunk = weight[start:end].float()
+            chunk.mul_(scale_f32)
+            out[start:end].copy_(chunk)
+        return out
+    if scale_f32.dim() == 1 and weight.dim() == 3 and scale_f32.shape[0] == weight.shape[0]:
+        scale_3d = scale_f32.view(-1, 1, 1)
+        if weight.numel() <= _FP8_DEQUANT_CHUNK_ELEMS:
+            return (weight.float() * scale_3d).to(torch.bfloat16)
+        out = torch.empty(weight.shape, dtype=torch.bfloat16, device=weight.device)
+        per_expert = max(1, weight.numel() // max(1, weight.shape[0]))
+        step = max(1, _FP8_DEQUANT_CHUNK_ELEMS // per_expert)
+        for start in range(0, weight.shape[0], step):
+            end = min(start + step, weight.shape[0])
+            chunk = weight[start:end].float()
+            chunk.mul_(scale_3d[start:end])
+            out[start:end].copy_(chunk)
+        return out
+    raise ValueError(
+        f"Unsupported static FP8 scale layout for {name!r}: weight={tuple(weight.shape)}, scale={tuple(scale.shape)}."
+    )
+
+
+@dataclass(frozen=True)
+class StaticFp8Decode:
+    """Fan-in of a Mistral 3/4 static FP8 weight with its ``_scale_inv`` sibling; decodes to bf16 on the target device
+    without touching the expert shard axis 0."""
+
+    siblings: tuple[str, ...]
+
+    @property
+    def dim(self) -> int:
+        """Never alters the expert shard axis 0."""
+        return 1
+
+    def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
+        (scale,) = siblings
+        return dequantize_static_fp8(first, scale, self.siblings[0])
+
+
+def attach_static_fp8_scales(
+    weight_map: dict[str, str],
+    disk_to_model: dict[str, str],
+    fanout: dict[str, ConvertTargets],
+) -> dict[str, ConvertTargets]:
+    """Pair every ``<weight>_scale_inv`` key in ``weight_map`` onto ``<weight>`` as a leading :class:`StaticFp8Decode`
+    op. Raises if a scale key has no base weight or collides with an existing ``FanIn``."""
+    updated = dict(fanout)
+    for scale_key in sorted(weight_map):
+        if not scale_key.endswith(SCALE_SUFFIX):
+            continue
+        base_key = scale_key[: -len(SCALE_SUFFIX)]
+        if base_key not in weight_map:
+            raise ValueError(
+                f"Static FP8 scale key {scale_key!r} has no matching weight key {base_key!r} in the checkpoint index."
+            )
+        decode = StaticFp8Decode((scale_key,))
+        existing = updated.get(base_key)
+        if existing is None:
+            updated[base_key] = ((disk_to_model.get(base_key, base_key), (decode,)),)
+            continue
+        composed: list[tuple[str, tuple[FanIn | _TensorOp, ...]]] = []
+        for model_key, ops in existing:
+            if ops and isinstance(ops[0], FanIn):
+                raise ValueError(
+                    f"Static FP8 weight {base_key!r} already leads with FanIn {type(ops[0]).__name__} "
+                    f"for {model_key!r}; cannot compose a second FanIn."
+                )
+            composed.append((model_key, (decode, *ops)))
+        updated[base_key] = tuple(composed)
+    return updated
 
 
 _TensorOp = Deinterleave | TakeChunk | PermuteRope | TakeRows

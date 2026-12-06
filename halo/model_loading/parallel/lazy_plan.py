@@ -16,7 +16,11 @@ from halo.checkpoint.reading import has_whole_model_weight_file, read_checkpoint
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
-from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.conversion import (
+    STATIC_FP8_ACTIVATION_SCALE_PATTERN,
+    FanIn,
+    attach_static_fp8_scales,
+)
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
@@ -25,6 +29,7 @@ from halo.model_loading.parallel.model_source import ModelSource, reject_ep_shar
 from halo.models.moe.config_fields import require_expert_count
 from halo.models.moe.expert_layout import HF_FUSED_EXPERT_KEYS
 from halo.models.moe.family_specs import (
+    MISTRAL4,
     experts_container_attrs,
     find_moe_family_spec,
     frozen_expert_sidecar_attrs,
@@ -65,6 +70,19 @@ def is_native_mxfp4(config: dict) -> bool:
     return spec is not None and spec.lazy_decodes_mxfp4 and quantization.get("quant_method") == "mxfp4"
 
 
+def is_native_static_fp8(config: dict) -> bool:
+    """Whether a ``config.json`` describes a Mistral 3/4 static FP8 release whose weights the lazy loaders decode to
+    bf16 on the fly (matching ``convert_mistral4_bf16.py``)."""
+    spec = find_moe_family_spec(config.get("model_type"))
+    quantization = config.get("quantization_config") or {}
+    return (
+        spec is MISTRAL4
+        and quantization.get("quant_method") == "fp8"
+        and quantization.get("fmt", "e4m3") == "e4m3"
+        and not quantization.get("weight_block_size")
+    )
+
+
 class ExpertKeyLayout(Enum):
     FUSED = auto()  # 3D tensors with the expert dim: sliced directly
     PER_EXPERT = auto()  # one key per expert: this rank's read and fused
@@ -93,7 +111,12 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
     if spec is not None and not spec.supports_lazy_loading:
         return LAZY_FAMILY_UNVERIFIED
     frozen = frozen_quantized_experts and supports_frozen_experts(spec)
-    if config.get("quantization_config") and not is_native_mxfp4(config) and not frozen:
+    if (
+        config.get("quantization_config")
+        and not is_native_mxfp4(config)
+        and not is_native_static_fp8(config)
+        and not frozen
+    ):
         return LAZY_QUANTIZED
     try:
         weight_map = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint").weight_map
@@ -275,13 +298,23 @@ def lazy_load_prologue(
     dtype = resolve_load_dtype(dtype, config)
     if ep_config is not None and ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    native_mxfp4 = is_native_mxfp4(read_checkpoint_config(model_path, missing_ok=True) or {})
-    if native_mxfp4:
-        # The experts load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 quantizer
-        # whatever its kernels allow, and the model's config, which every save writes, no longer claims MXFP4.
+    raw_config = read_checkpoint_config(model_path, missing_ok=True) or {}
+    native_mxfp4 = is_native_mxfp4(raw_config)
+    native_static_fp8 = is_native_static_fp8(raw_config)
+    if native_mxfp4 or native_static_fp8:
+        # The quantized tensors load decoded to bf16. Dropped before the shell, so transformers builds no quantizer
+        # whatever its kernels allow, and the model's config, which every save writes, no longer claims quantization.
         if getattr(config, "quantization_config", None) is not None:
             del config.quantization_config
-        logger.info(f"[Rank {rank}] Native MXFP4 checkpoint: decoding its experts to bf16 while loading")
+        text_subconfig = getattr(config, "text_config", None)
+        if getattr(text_subconfig, "quantization_config", None) is not None:
+            del text_subconfig.quantization_config
+        if native_mxfp4:
+            logger.info(f"[Rank {rank}] Native MXFP4 checkpoint: decoding its experts to bf16 while loading")
+        else:
+            logger.info(
+                f"[Rank {rank}] Native static FP8 checkpoint: decoding quantized weights to bf16 while loading"
+            )
 
     checkpoint = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint")
     weight_map, shard_files = checkpoint.weight_map, list(checkpoint.shard_files)
@@ -292,7 +325,7 @@ def lazy_load_prologue(
     logger.info(f"[Rank {rank}] Instantiating model on meta device...")
     with fs_aware_main_first(meta_init_phase):
         try:
-            model = build_meta_shell(bool(missing_shard_files))
+            model = build_meta_shell(bool(missing_shard_files) or native_static_fp8)
         except MetaShellBuildError as e:
             raise RuntimeError(
                 f"{e} There is no safe fallback: instantiating this architecture from the checkpoint would "
@@ -302,12 +335,17 @@ def lazy_load_prologue(
 
     model_keys = set(model.state_dict().keys())
     disk_to_model, conversion_fanout = family_key_mapping(model, list(weight_map.keys()), native_mxfp4=native_mxfp4)
+    if native_static_fp8:
+        conversion_fanout = attach_static_fp8_scales(weight_map, disk_to_model, conversion_fanout)
+    ignore_unexpected = list(getattr(model, "_keys_to_ignore_on_load_unexpected", None) or ())
+    if native_static_fp8:
+        ignore_unexpected.append(STATIC_FP8_ACTIVATION_SCALE_PATTERN)
     plans = WeightPlanner(ep_config).build(
         weight_map,
         disk_to_model,
         model_keys,
         fanout=conversion_fanout,
-        ignore_unexpected=getattr(model, "_keys_to_ignore_on_load_unexpected", None) or (),
+        ignore_unexpected=ignore_unexpected,
     )
     return LazyLoadPlan(
         model=model,

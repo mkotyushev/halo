@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import os
 import threading
 from collections import defaultdict
@@ -260,6 +261,9 @@ class SafetensorsWeightLoader:
             return s[...]
 
         shape = s.get_shape()
+        # A scalar fan-in sibling (e.g. a per-bank static FP8 scale_inv) broadcasts across every expert.
+        if disk_key != plan.disk_key and math.prod(shape) == 1:
+            return s[...]
         if plan.shard_total and shape[plan.shard_dim] != plan.shard_total:
             # A longer axis satisfies the ranged reads without error and no rank would own the extra
             # experts; a shorter one returns fewer rows and is caught by the post-read shape check.

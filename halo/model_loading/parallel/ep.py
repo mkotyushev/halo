@@ -72,18 +72,19 @@ def _meta_shell(
     dtype,
     trust_remote_code: bool,
     frozen_quantized_experts: bool,
+    config_only: bool = False,
     **model_kwargs,
 ) -> nn.Module:
     """The meta shell the lazy plan targets; frozen experts trade their bf16 weights for the release's packed slots.
-    That shell is built from the config alone: a meta ``from_pretrained`` checks the packed release tensors against the
-    bf16 expert shapes and refuses them."""
+    Built from the config alone when ``config_only`` or ``frozen_quantized_experts``, avoiding a meta
+    ``from_pretrained`` over packed or FP8 release shards."""
     shell = instantiate_on_meta(
         model_name_or_path,
         model_class,
         config,
         dtype=dtype,
         trust_remote_code=trust_remote_code,
-        config_only=frozen_quantized_experts,
+        config_only=config_only or frozen_quantized_experts,
         **model_kwargs,
     )
     if frozen_quantized_experts:
@@ -116,13 +117,14 @@ def load_ep_model_lazy(
         ep_config,
         dtype=dtype,
         meta_init_phase="ep_lazy_meta_init",
-        build_meta_shell=lambda _incomplete: _meta_shell(
+        build_meta_shell=lambda config_only: _meta_shell(
             model_name_or_path,
             model_class,
             config,
             dtype=dtype,
             trust_remote_code=trust_remote_code,
             frozen_quantized_experts=frozen_quantized_experts,
+            config_only=config_only,
             **model_kwargs,
         ),
     )
