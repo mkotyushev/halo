@@ -12,11 +12,19 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.models.mistral4.modeling_mistral4 import eager_attention_forward
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.mistral4_mla import (
+    fused_mistral4_mla_kv_prep,
+    fused_mistral4_mla_q_prep,
+    warm_mistral4_mla_kernels,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -187,6 +195,227 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
+def _can_use_fused_mistral4_mla(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    position_ids: torch.Tensor | None,
+    cache,
+    kwargs: dict,
+) -> tuple[float, int] | None:
+    """``(llama_4_scaling_beta, original_max_position_embeddings)`` when ``module``'s call satisfies every
+    precondition of the fused Triton MLA prep kernels, else ``None`` to delegate to upstream ``forward``."""
+    if not hidden_states.is_cuda or cache is not None or kwargs.get("past_key_values") is not None:
+        return None
+    if position_ids is None or position_ids.ndim != 2 or not position_ids.is_cuda or position_embeddings is None:
+        return None
+    cos, sin = position_embeddings
+    if (
+        cos.ndim != 3
+        or sin.ndim != 3
+        or not cos.is_cuda
+        or not sin.is_cuda
+        or cos.dtype != hidden_states.dtype
+        or sin.dtype != hidden_states.dtype
+    ):
+        return None
+    if torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"):
+        return None
+    if (
+        module.qk_rope_head_dim <= 0
+        or module.qk_rope_head_dim % 2 != 0
+        or module.qk_nope_head_dim <= 0
+        or module.v_head_dim <= 0
+        or cos.shape[-1] != module.qk_rope_head_dim
+        or sin.shape[-1] != module.qk_rope_head_dim
+    ):
+        return None
+    rope_params = getattr(module.config, "rope_parameters", None)
+    if not isinstance(rope_params, dict):
+        return None
+    beta = rope_params.get("llama_4_scaling_beta")
+    orig_max_pe = rope_params.get("original_max_position_embeddings")
+    if beta is None or orig_max_pe is None:
+        return None
+    return float(beta), int(orig_max_pe)
+
+
+def _mistral4_mla_attention_forward(
+    self,
+    original_forward: Callable,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    cache=None,
+    **kwargs,
+):
+    """``Mistral4Attention.forward`` with fused Triton Q/K/V RoPE, llama-4 query scale and KV split/broadcast into
+    ``[B, S, H, D]`` flash layout (zero-copy through ``transpose(1, 2)`` into FlashAttention); falls back cleanly on
+    CPU, KV-cache updates or non-standard shapes."""
+    scale_params = _can_use_fused_mistral4_mla(self, hidden_states, position_embeddings, position_ids, cache, kwargs)
+    if scale_params is None:
+        if "past_key_values" in kwargs and cache is None:
+            return original_forward(self, hidden_states, position_embeddings, attention_mask, position_ids, **kwargs)
+        return original_forward(
+            self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
+        )
+
+    beta, orig_max_pe = scale_params
+    batch_size, seq_length = hidden_states.shape[:-1]
+    if self.q_lora_rank is None:
+        q_states = self.q_proj(hidden_states)
+    else:
+        q_states = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+    q_raw = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
+
+    compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
+    kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+    kv_raw = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(
+        batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+    )
+
+    cos, sin = position_embeddings
+    rope_interleave = bool(self.config.rope_interleave)
+    query_states = fused_mistral4_mla_q_prep(
+        q_raw,
+        cos,
+        sin,
+        position_ids,
+        qk_nope_head_dim=self.qk_nope_head_dim,
+        qk_rope_head_dim=self.qk_rope_head_dim,
+        rope_interleave=rope_interleave,
+        llama_4_scaling_beta=beta,
+        original_max_position_embeddings=orig_max_pe,
+    ).transpose(1, 2)
+    key_states, value_states = fused_mistral4_mla_kv_prep(
+        kv_raw,
+        k_rot,
+        cos,
+        sin,
+        qk_nope_head_dim=self.qk_nope_head_dim,
+        qk_rope_head_dim=self.qk_rope_head_dim,
+        v_head_dim=self.v_head_dim,
+        rope_interleave=rope_interleave,
+    )
+    key_states = key_states.transpose(1, 2)
+    value_states = value_states.transpose(1, 2)
+
+    attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, eager_attention_forward
+    )
+    attn_output, attn_weights = attention_interface(
+        self,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=0.0 if not self.training else self.attention_dropout,
+        scaling=self.scaling,
+        position_ids=position_ids,
+        **kwargs,
+    )
+    attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, attn_weights
+
+
+def _mistral4_mla_instance_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    cache=None,
+    **kwargs,
+):
+    return _mistral4_mla_attention_forward(
+        self,
+        type(self).forward,
+        hidden_states,
+        position_embeddings,
+        attention_mask,
+        position_ids,
+        cache=cache,
+        **kwargs,
+    )
+
+
+def _fused_mistral4_mla_attention_class(original: type) -> type:
+    """``original`` with fused Triton MLA Q/K/V prep; ``_rebrand`` preserves ``Mistral4Attention`` so TP/CP registries
+    match unchanged."""
+
+    class _FusedMistral4Attention(original):
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+            attention_mask: torch.Tensor | None,
+            position_ids: torch.Tensor,
+            cache=None,
+            **kwargs,
+        ):
+            return _mistral4_mla_attention_forward(
+                self,
+                original.forward,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                position_ids,
+                cache=cache,
+                **kwargs,
+            )
+
+    return _rebrand(_FusedMistral4Attention, original, "mla_attention")
+
+
+def _warm_mistral4_mla_modules(model: nn.Module) -> None:
+    """Compile the four fused MLA prep kernels once per unique shape/dtype on CUDA modules at model finalization."""
+    seen: set[tuple] = set()
+    for module in model.modules():
+        bound = module.__dict__.get("forward")
+        is_patched = getattr(type(module), _PATCHED_MARKER, None) == "mla_attention" or (
+            isinstance(bound, functools.partial) and bound.func is _mistral4_mla_instance_forward
+        )
+        if not is_patched:
+            continue
+        kv_a = getattr(getattr(module, "kv_a_proj_with_mqa", None), "weight", None)
+        kv_b = getattr(getattr(module, "kv_b_proj", None), "weight", None)
+        if kv_a is None or kv_b is None or not kv_a.is_cuda:
+            continue
+        head_kv = module.qk_nope_head_dim + module.v_head_dim
+        local_heads = max(1, kv_b.shape[0] // head_kv) if head_kv > 0 else module.num_heads
+        rope_interleave = bool(module.config.rope_interleave)
+        dtypes = [kv_a.dtype]
+        if kv_a.dtype == torch.float32 and torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+        for dtype in dtypes:
+            key = (
+                kv_a.device,
+                dtype,
+                module.qk_nope_head_dim,
+                module.qk_rope_head_dim,
+                module.v_head_dim,
+                rope_interleave,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            warm_mistral4_mla_kernels(
+                n_heads=local_heads,
+                qk_nope_head_dim=module.qk_nope_head_dim,
+                qk_rope_head_dim=module.qk_rope_head_dim,
+                v_head_dim=module.v_head_dim,
+                rope_interleave=rope_interleave,
+                device=kv_a.device,
+                dtype=dtype,
+            )
+
+
+def _mla_flag_on(flags: dict) -> bool:
+    return bool(flags.get("mla_attention", flags.get("rms_norm")))
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -208,6 +437,14 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             if getattr(original, _PATCHED_MARKER, None) != "glu_mlp":
                 setattr(module, name, _fused_glu_mlp_class(original))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
+
+    if _mla_flag_on(flags) and spec.mla_attention:
+        for name in spec.mla_attention:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "mla_attention":
+                setattr(module, name, _fused_mistral4_mla_attention_class(original))
+        register_kernel_warmup(_warm_mistral4_mla_modules)
+        patched.append(f"MLA({', '.join(spec.mla_attention)})")
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
@@ -270,6 +507,14 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             if fused_mul is not None:
                 setattr(module, _GLU_MUL_ATTR, fused_mul)
                 _bind_forward(module, _fused_glu_forward)
+    if _mla_flag_on(flags) and spec.mla_attention:
+        for module in model.modules():
+            if type(module).__name__ not in spec.mla_attention:
+                continue
+            if getattr(type(module), _PATCHED_MARKER, None) == "mla_attention" and "forward" not in module.__dict__:
+                continue
+            _bind_forward(module, _mistral4_mla_instance_forward)
+        register_kernel_warmup(_warm_mistral4_mla_modules)
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.fused_heads:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.

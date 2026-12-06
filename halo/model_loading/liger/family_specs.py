@@ -59,6 +59,9 @@ class LigerFamilySpec:
     # MLP classes whose forward is exactly `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/
     # `down_proj`. A clamped, scaled or differently-named GLU must not be listed.
     glu_mlp: tuple[str, ...] = ()
+    # Mistral-4 MLA attention classes whose Q/K/V prep (interleaved/rotate-half YaRN RoPE, llama-4 query scale,
+    # KV split/broadcast-concat and `[B, S, H, D]` layout) runs through `halo/kernels/mistral4_mla.py`.
+    mla_attention: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
     # Multimodal wrappers loading the family as their tower, whose head takes the same fused forward as `causal_lm`.
@@ -91,7 +94,8 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm) - set(self.remote_classes)
+            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.mla_attention + self.causal_lm)
+            - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
             raise ValueError(
@@ -130,7 +134,8 @@ class LigerFamilySpec:
                 )
         # A role upstream also claims is caught at patch time, on the class upstream replaced.
         if self.delegates_to_upstream and not (
-            self.modeling_module and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.causal_lm)
+            self.modeling_module
+            and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.mla_attention or self.causal_lm)
         ):
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} delegates to upstream Liger but adds no role "
@@ -156,6 +161,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.mistral4.modeling_mistral4",
         rms_norm=("Mistral4RMSNorm",),
         glu_mlp=("Mistral4MLP",),
+        mla_attention=("Mistral4Attention",),
         causal_lm=("Mistral4ForCausalLM",),
         wrapper_heads=(MISTRAL3_WRAPPER_HEAD,),
         flce_default=True,

@@ -55,11 +55,11 @@ On save, gate/up shards are all-gathered, concatenated back into contiguous halv
 
 Liger upstream ships no `mistral4` applier; Halo covers `mistral4` from its own spec in `halo/model_loading/liger/family_specs.py`. A `mistral3` checkpoint resolves through its text tower: this spec for a `mistral4` tower, upstream's `mistral` applier for a Mistral Small 3.x one.
 
-With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNorm and `Mistral4MLP` for Halo's fused SwiGLU, and runs the fused loss by default, so no `[B*S, 131072]` logits plane is built.
+With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNorm, `Mistral4MLP` for Halo's fused SwiGLU, and `Mistral4Attention` for Halo's fused Triton MLA Q/K/V prep (`halo/kernels/mistral4_mla.py`), and runs the fused loss by default so no `[B*S, 131072]` logits plane is built. The fused MLA prep folds interleaved or rotate-half YaRN RoPE, the llama-4 logarithmic query scale, KV split/broadcast-concat and `[B, S, H, D]` flash layout into two zero-saved-activation kernels with atomic-free backward passes (compiled once at model finalization via `halo/models/kernel_warmups.py`), falling back to upstream `Mistral4Attention.forward` on CPU or KV-cache updates.
 
 `mistral3` checkpoints load as `Mistral3ForConditionalGeneration`, whose head the spec patches with the same fused forward as `Mistral4ForCausalLM` ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 
-RoPE stays unfused, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale. The spec leaves `rope` off, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`.
+Upstream Liger's `rope` stays off (`liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale), so `rope: true` in `liger_kernel_config` still raises `NotImplementedError`.
 
 ## Model loading
 
