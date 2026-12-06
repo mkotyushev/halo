@@ -154,6 +154,7 @@ def load_ep_model_lazy(
             if base.expert_layout == ExpertKeyLayout.PER_EXPERT
             else None
         ),
+        broadcast_replicated=True,
     )
 
     logger.info(f"[Rank {rank}] Applying EP patching...")
