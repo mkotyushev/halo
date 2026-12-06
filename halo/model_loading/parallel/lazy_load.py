@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import weakref
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from functools import partial
@@ -39,7 +40,9 @@ _DIRECT_BROADCAST_BYTES = 64 * 2**20
 # Coalesced flat-byte bucket size for broadcasting small replicated parameters across a node's NVLink group.
 _BROADCAST_BUCKET_BYTES = 128 * 2**20
 
-_node_broadcast_groups: dict[tuple[int, int, int], dist.ProcessGroup] = {}
+_node_broadcast_groups: weakref.WeakKeyDictionary[dist.ProcessGroup, dict[tuple[int, int], dist.ProcessGroup]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _parameter_at(model: nn.Module, key: str) -> nn.Parameter | None:
@@ -68,15 +71,14 @@ def _resolve_node_broadcast_scope() -> tuple[dist.ProcessGroup | None, int, int,
     rank = dist.get_rank()
     if local_world == world:
         return None, 0, rank, local_world
-    default_id = id(dist.distributed_c10d._get_default_group())
-    cache_key = (default_id, world, local_world)
-    group = _node_broadcast_groups.get(cache_key)
+    default_group = dist.distributed_c10d._get_default_group()
+    per_default = _node_broadcast_groups.setdefault(default_group, {})
+    cache_key = (world, local_world)
+    group = per_default.get(cache_key)
     node_idx = rank // local_world
     if group is None:
         rank_lists = [list(range(n * local_world, (n + 1) * local_world)) for n in range(world // local_world)]
-        group = _node_broadcast_groups[cache_key] = build_groups(
-            rank_lists, mine=node_idx, what="node_weight_broadcast"
-        )
+        group = per_default[cache_key] = build_groups(rank_lists, mine=node_idx, what="node_weight_broadcast")
     node_base = node_idx * local_world
     return group, node_base, rank - node_base, local_world
 
@@ -229,9 +231,16 @@ def _stream_replicated_across_node(
     guard.reject()
 
     scope = _resolve_node_broadcast_scope()
+    if scope is None:
+        loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
+        guard.run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32))
+        guard.reject()
+        return
+
     local_plans, shared = _partition_replicated_plans(model, plans, dtype, keep_fp32)
     signature = [(p.model_key, p.shard_file, shape, str(dt)) for p, shape, dt, _ in shared]
-    if scope is None or not shared or not agree_across_ranks(signature):
+    agreed = agree_across_ranks(signature)
+    if not agreed or not shared:
         loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
         guard.run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32))
         guard.reject()
@@ -239,13 +248,21 @@ def _stream_replicated_across_node(
 
     node_group, node_base, local_rank, local_world = scope
     owners = _assign_replicate_owners(shared, local_world)
-    owned_plans = [entry[0] for entry in shared if owners[entry[0].model_key] == local_rank]
+    owned_entries = [entry for entry in shared if owners[entry[0].model_key] == local_rank]
+    owned_plans = [entry[0] for entry in owned_entries]
     peer_entries = [entry for entry in shared if owners[entry[0].model_key] != local_rank]
 
     def load_owned_and_allocate_peers() -> None:
         SafetensorsWeightLoader(model_path, weight_map, device=device).load_into_model(
             model, [*local_plans, *owned_plans], dtype=dtype, keep_fp32=keep_fp32
         )
+        for plan, shape, final_dtype, _nbytes in owned_entries:
+            loaded = model.get_parameter(plan.model_key)
+            if tuple(loaded.shape) != shape or loaded.dtype != final_dtype:
+                raise RuntimeError(
+                    f"Replicated broadcast for {plan.model_key!r}: expected ({shape}, {final_dtype}), "
+                    f"got ({tuple(loaded.shape)}, {loaded.dtype})."
+                )
         for plan, shape, final_dtype, _nbytes in peer_entries:
             assign_tensor_to_model(model, plan.model_key, torch.empty(shape, dtype=final_dtype, device=device))
 

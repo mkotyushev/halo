@@ -168,5 +168,31 @@ def test_single_owner_read_failure_fences_cleanly_without_hanging_peers(mistral3
     assert all((tmp_path / f"ok{rank}").read_text() == "caught" for rank in range(4))
 
 
+def _gloo_asymmetric_shared_worker(rank: int, ckpt: str, out_dir: str) -> None:
+    orig_partition = lazy_load._partition_replicated_plans
+
+    def asymmetric_partition(model, plans, dtype, keep_fp32):
+        local_plans, shared = orig_partition(model, plans, dtype, keep_fp32)
+        if rank == 0:
+            return plans, []
+        return local_plans, shared
+
+    config = AutoConfig.from_pretrained(ckpt)
+    ep_config = stubbed_rank_ep_config(2, 2, rank, config.text_config.n_routed_experts)
+    with (
+        patch.object(lazy_load, "_uses_intra_node_broadcast", return_value=True),
+        patch.object(lazy_load, "_partition_replicated_plans", asymmetric_partition),
+    ):
+        load_ep_model_lazy(ckpt, ep_config, config, dtype=torch.bfloat16, model_class=MISTRAL3.load_class)
+    Path(out_dir, f"ok{rank}").write_text("fallback")
+
+
+def test_asymmetric_empty_shared_falls_back_without_deadlocking(mistral3_checkpoint: str, tmp_path: Path):
+    run_gloo_ranks(
+        _gloo_asymmetric_shared_worker, 2, mistral3_checkpoint, str(tmp_path), env={"LOCAL_WORLD_SIZE": "2"}
+    )
+    assert all((tmp_path / f"ok{rank}").read_text() == "fallback" for rank in range(2))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
