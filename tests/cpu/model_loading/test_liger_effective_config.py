@@ -328,8 +328,8 @@ def test_user_requested_flce_yields_the_defaulted_cross_entropy(monkeypatch):
 
 def test_cross_entropy_default_stays_on_without_an_flce_request(monkeypatch):
     applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    config = types.SimpleNamespace(model_type="mistral4", text_config=None)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "laguna", applier)
+    config = types.SimpleNamespace(model_type="laguna", text_config=None)
     applied = dispatch.apply_liger_kernel(config, None)
     assert applied["cross_entropy"] is True and applied["fused_linear_cross_entropy"] is False
 

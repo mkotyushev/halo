@@ -109,6 +109,13 @@ def _toolkit_applier(model_type: str | None, applier) -> LigerApplier | None:
     return applier
 
 
+def _fuses_wrapper_head(applier, wrapper_type: str | None) -> bool:
+    """Whether ``applier``'s spec patches the head of the ``wrapper_type`` wrapper with the fused loss."""
+    return isinstance(applier, LigerApplier) and any(
+        head.model_type == wrapper_type for head in applier.spec.wrapper_heads
+    )
+
+
 def liger_ep_disables_fused_glu(needs_ep_layers: bool, model_config) -> bool:
     """True only when an EP layer replaces every module the applier's GLU patch swaps: upstream swaps the routed
     experts the EP layer replaces, a toolkit spec the dense and shared-expert MLPs every EP layer adopts."""
@@ -341,10 +348,12 @@ def _run_resolved_applier(
     """Apply the resolved applier; returns the applied config, or ``None`` when none ran. A family no applier covers
     warns, as ``use_liger_kernel`` defaults on, and raises when a specific kernel was requested."""
     resolved_type, apply_fn = _resolve_applier(model_type, fallback_model_type)
+    through_text_config = apply_fn is not None and resolved_type != model_type
     # Resolved through a multimodal wrapper's text tower: the fused loss patches the tower's `*ForCausalLM`, which that
-    # model never instantiates, so it would report as applied while the logits plane materializes.
-    wrapper_head = apply_fn is not None and resolved_type != model_type
-    if wrapper_head:
+    # model never instantiates, so it would report as applied while the logits plane materializes, unless the tower's
+    # spec also patches the wrapper's own head.
+    wrapper_head = through_text_config and not _fuses_wrapper_head(apply_fn, model_type)
+    if through_text_config:
         suffix = " (toolkit applier)" if resolved_type in _TOOLKIT_LIGER_APPLIERS else ""
         if is_global_main_process():
             logger.info(

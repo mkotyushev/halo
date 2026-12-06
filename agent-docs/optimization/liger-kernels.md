@@ -33,7 +33,8 @@ and a dash is left unfused, with the reason.
 
 | Model | model_type | RMSNorm | GLU MLP | RoPE | CE | FLCE |
 |---|---|:--:|:--:|:--:|:--:|:--:|
-| Mistral 4 | `mistral4` (a `mistral3` wrapper resolves through its text tower: `mistral4` here, `mistral` upstream) | ✅ | ✅ | — interleaved YARN; the llama-4 log scale follows it | ✅ | ✅ text-only checkpoints; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
+| Mistral 4 | `mistral4` (a `mistral3` wrapper resolves through its text tower: `mistral4` here, `mistral` upstream) | ✅ | ✅ | — interleaved YARN; the llama-4 log scale follows it | ✅ | ✅ **default**, on the `mistral3` wrapper's head too ([below](#fused-loss-under-a-multimodal-wrapper)) |
+| Ministral 3 | `ministral3` (the dense tower of `mistral3` checkpoints) | ✅ | ✅ | — YARN; the llama-4 log scale follows it | ✅ | ✅ **default**, on the `mistral3` wrapper's head too |
 | Zaya | `zaya` | ✅ | — EP layer owns the experts | — partial rotary | ✅ | ✅ **default** |
 | DeepSeek-V4 | `deepseek_v4` | — no parity test covers the swap; the loaders cast the fp32-pinned weights to the run dtype, where the eager norm matches the kernel's output dtype | — clamped SwiGLU | — interleaved partial | ✅ | ✅ **default** |
 | Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | — no GPU row has compared upstream's swap of the `1 + w` norms with the eager forward | — not compared either | — not compared either | ✅ | — no `*ForCausalLM`; the composite's head scales and softcaps |
@@ -125,9 +126,15 @@ Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through 
 and scores the loss itself, so the fused path never runs there either.
 
 A fused loss there would report as applied while the logits plane materializes anyway, and trade away the
-CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
-whenever it resolved through the text config, warning if the config requested it, and keeps `cross_entropy`
-on.
+CE kernel that does reach the decoder. When the dispatch resolves through the text config it forces
+`fused_linear_cross_entropy` off, warns on a request, and keeps `cross_entropy` on. A tower spec naming the
+wrapper's head in `wrapper_heads` lifts that force-off.
+
+`mistral3` is named so on `mistral4` and `ministral3`, which patch `Mistral3ForConditionalGeneration` with the same
+fused forward as their `*ForCausalLM`. Its forward projects the decoder's last hidden state through a plain `lm_head`
+into the shared loss and passes image inputs as keywords. Mistral Small 4, Ministral 3 and Devstral Small 2 therefore
+train on the fused loss by default and skip the `[B*S, 131072]` logits plane. Mistral Small 3.x resolves upstream's
+`mistral` applier and keeps the force-off. `tests/cpu/models/test_liger_wrapper_head.py` checks image and text rows.
 
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. For the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only
@@ -249,14 +256,14 @@ resolved applier's signature does not accept is dropped with a warning naming it
 | `swiglu` | On | Auto-off where the applier's own default is `False` (GptOss, whose upstream applier has no SwiGLU patch block; Qwen3-VL), and where an upstream applier's expert-FFN swap is replaced by an EP layer, which runs Halo's own fused GLU combine instead. A Halo spec patches the dense and shared-expert MLPs, which survive EP ([EP behavior](#ep--cp--tp--pp-behavior)). Forced off, even when requested, wherever upstream's swap would reach [routed experts Halo does not wrap](#routed-experts) |
 | `geglu` | On | Gemma 4. Served by Halo's spec on the always-on dense `Gemma4TextMLP`, which survives the EP layer, so it is not forced off under EP |
 | `cross_entropy` | On | Keeps logits for metrics. Always Halo's scoped patch. Force-off under TP, CP and PP, and defaulted off when the config explicitly requests `fused_linear_cross_entropy` (the two are mutually exclusive; setting both explicitly raises) |
-| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
+| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash, Mistral 4, Ministral 3 and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
 
 Precedence is generic defaults < per-model defaults < user keys, and user keys win except over the TP/CP
 force-offs ([below](#ep--cp--tp--pp-behavior)), the wrapper and prefix-LM force-offs, the
 [routed-experts](#routed-experts) force-off and the `layer_norm` force-off, which overwrite an explicit `true`.
 
 Per-model defaults are read off each applier's own signature (`_PER_MODEL_DEFAULTS`), derived from the spec's
-`flce_default`, set by the four large-vocabulary families above and nothing else.
+`flce_default`, set by the six large-vocabulary families above and nothing else.
 
 Halo overrides two library defaults. It turns TRL's `use_liger_kernel=False` to `True` through
 `_TOOLKIT_DEFAULTS` in `halo/configs/parser.py`. It reverses Liger's `fused_linear_cross_entropy=True,

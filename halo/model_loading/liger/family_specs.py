@@ -17,6 +17,25 @@ _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
 @dataclass(frozen=True)
+class WrapperHead:
+    """A multimodal wrapper's ``*ForConditionalGeneration``, loaded for checkpoints of ``model_type`` whose text tower
+    is the family, whose forward the generic fused loss reproduces: its backbone takes the image inputs as keywords and
+    returns the tower's last hidden state, which the head projects through a plain ``lm_head`` into the shared loss."""
+
+    model_type: str
+    modeling_module: str
+    class_name: str
+
+
+# Every Mistral 3 checkpoint (Mistral Small 3.x and 4, Ministral 3, Devstral Small 2), whatever its tower.
+MISTRAL3_WRAPPER_HEAD = WrapperHead(
+    model_type="mistral3",
+    modeling_module="transformers.models.mistral3.modeling_mistral3",
+    class_name="Mistral3ForConditionalGeneration",
+)
+
+
+@dataclass(frozen=True)
 class LigerFamilySpec:
     """The Liger-patchable surface of one family, by role. ``remote_classes`` identify a ``trust_remote_code`` module;
     ``delegates_to_upstream`` keeps upstream's applier for every role it declares, the spec naming only what the
@@ -42,6 +61,8 @@ class LigerFamilySpec:
     glu_mlp: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
+    # Multimodal wrappers loading the family as their tower, whose head takes the same fused forward as `causal_lm`.
+    wrapper_heads: tuple[WrapperHead, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
     fp32_logits: bool = False
     # The head adds the router aux loss after the projection the fused loss replaces, so the fused forward refuses
@@ -81,6 +102,8 @@ class LigerFamilySpec:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
+        if self.wrapper_heads and not self.causal_lm:
+            raise ValueError(f"LigerFamilySpec for {self.model_types} declares wrapper heads but no causal_lm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_casting_mode="
@@ -114,20 +137,39 @@ class LigerFamilySpec:
                 f"of its own to a native modeling module; drop it and resolve on the upstream registry."
             )
 
+    @property
+    def fused_heads(self) -> tuple[str, ...]:
+        """The class names whose forward the fused loss replaces: the causal LMs, then the wrapper heads."""
+        return self.causal_lm + tuple(head.class_name for head in self.wrapper_heads)
 
-# A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one
-# whose tower may be either of two siblings resolves through `text_config.model_type` instead. GLM-5 Next
-# and Step-3.7 define no `*ForCausalLM`, and both Inklings' heads truncate the vocabulary, so they keep the
-# unfused head.
+
+# A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one whose tower
+# may be either of two siblings resolves through `text_config.model_type` instead, and takes the fused loss only where
+# the tower's spec names its head in `wrapper_heads`. GLM-5 Next and Step-3.7 define no `*ForCausalLM`, and both
+# Inklings' heads truncate the vocabulary, so they keep the unfused head.
 LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # Mistral 4, the text tower of `mistral3` checkpoints such as Mistral Small 4. Rotary is
     # interleaved (`rope_interleave`) YARN; the llama-4 log scale is applied to the queries after it.
+    # FLCE by default, as the `[B*S, 131072]` logits plane binds.
     LigerFamilySpec(
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
         rms_norm=("Mistral4RMSNorm",),
         glu_mlp=("Mistral4MLP",),
         causal_lm=("Mistral4ForCausalLM",),
+        wrapper_heads=(MISTRAL3_WRAPPER_HEAD,),
+        flce_default=True,
+    ),
+    # Ministral 3, the dense text tower of `mistral3` checkpoints such as Ministral 3 and Devstral Small 2. Rotary is
+    # YARN with the llama-4 log scale after it. FLCE by default, as the `[B*S, 131072]` logits plane binds.
+    LigerFamilySpec(
+        model_types=("ministral3",),
+        modeling_module="transformers.models.ministral3.modeling_ministral3",
+        rms_norm=("Ministral3RMSNorm",),
+        glu_mlp=("Ministral3MLP",),
+        causal_lm=("Ministral3ForCausalLM",),
+        wrapper_heads=(MISTRAL3_WRAPPER_HEAD,),
+        flce_default=True,
     ),
     # Zaya. RMSNorm only besides the loss: the EP layer replaces `ZayaSparseMoeBlock`, and the
     # rotary is partial. FLCE by default, as the `[B*S, 262272]` logits plane is the binding limit.

@@ -358,10 +358,50 @@
    "causal_lm": [
     "Mistral4ForCausalLM"
    ],
+   "wrapper_heads": [
+    {
+     "model_type": "mistral3",
+     "modeling_module": "transformers.models.mistral3.modeling_mistral3",
+     "class_name": "Mistral3ForConditionalGeneration"
+    }
+   ],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
+  {
+   "model_types": [
+    "ministral3"
+   ],
+   "modeling_module": "transformers.models.ministral3.modeling_ministral3",
+   "rms_norm": [
+    "Ministral3RMSNorm"
+   ],
+   "rms_norm_casting_mode": "llama",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "liger",
+   "gated_rms_norm": [],
+   "glu_mlp": [
+    "Ministral3MLP"
+   ],
+   "causal_lm": [
+    "Ministral3ForCausalLM"
+   ],
+   "wrapper_heads": [
+    {
+     "model_type": "mistral3",
+     "modeling_module": "transformers.models.mistral3.modeling_mistral3",
+     "class_name": "Mistral3ForConditionalGeneration"
+    }
+   ],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -382,6 +422,7 @@
    "causal_lm": [
     "ZayaForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -404,6 +445,7 @@
    "causal_lm": [
     "DeepseekV4ForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": true,
    "rope": false,
@@ -430,6 +472,7 @@
    "causal_lm": [
     "Glm4MoeLiteForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -456,6 +499,7 @@
    "causal_lm": [
     "LagunaForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": true,
    "rope": false,
@@ -486,6 +530,7 @@
    ],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -510,6 +555,7 @@
    "causal_lm": [
     "NemotronHForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": true,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -533,6 +579,7 @@
    ],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -558,6 +605,7 @@
     "Qwen3_5MoeMLP"
    ],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -584,6 +632,7 @@
     "Qwen3NextMLP"
    ],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -608,6 +657,7 @@
    "causal_lm": [
     "Qwen4ExpForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": true,
    "rope": false,
@@ -630,6 +680,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -654,6 +705,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -680,6 +732,7 @@
     "Gemma4TextMLP"
    ],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -704,6 +757,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -727,6 +781,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -750,6 +805,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -773,6 +829,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -797,6 +854,7 @@
    "causal_lm": [
     "Lfm2ForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": true,
@@ -821,6 +879,7 @@
    "causal_lm": [
     "Lfm2MoeForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": true,
@@ -845,6 +904,7 @@
    "causal_lm": [
     "Cohere2ForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -871,6 +931,7 @@
    "causal_lm": [
     "Cohere2MoeForCausalLM"
    ],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -894,6 +955,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -917,6 +979,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -942,6 +1005,7 @@
     "BailingMoeV2MLP"
    ],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
@@ -969,6 +1033,7 @@
     "BailingMoeV3MLP"
    ],
    "causal_lm": [],
+   "wrapper_heads": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,

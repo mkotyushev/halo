@@ -14,7 +14,7 @@ Online and environmental GRPO take a full-weight sync of these releases on both 
 
 - The LoRA recipe targets the language model by regex. A name list (`q_proj`, …, `down_proj`) also matches Pixtral's attention and feed-forward, 168 more modules on both releases, and `all-linear` reaches the tower and the projector too. The LoRA recipe matches `.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))`.
 - The recipes keep `packing: false`, as they were measured. Packed documents stay apart on a `ministral3` tower (`tests/gpu/data/test_family_packing_isolation.py --family ministral3`), so a text run can turn packing on.
-- The recipes set `use_liger_kernel: false`, as Liger has no applier for this class; a run with it on only warns.
+- The recipes set `use_liger_kernel: false`, as they were measured. With it on, the `ministral3` spec fuses the norms and the GLU MLPs, and the fused loss runs on the `Mistral3ForConditionalGeneration` head ([Liger Kernels → Fused loss under a multimodal wrapper](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 - The completion marker (`assistant_message_template`) is `[/INST]`, which immediately precedes the assistant content; the span ends at `</s>`. The hub template adds its default system prompt to every conversation that has none, UltraChat's and Tulu-3's included, and that prompt states the day's date, so the same row renders differently on another day. The template refuses an empty assistant turn, and the preference trainers drop a pair with an empty reply before any template maps it ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so the preference recipes read the Tulu-3 mixture as published.
 
 ## Configs

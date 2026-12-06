@@ -4,7 +4,9 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -23,6 +25,13 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Stashed on a patched head forward so a second application preserves the unpatched class's signature.
+_UNPATCHED_FORWARD_ATTR = "_halo_lce_unpatched_forward"
+
+
+@dataclass
+class _LigerWrapperCausalLMOutput(LigerMoeCausalLMOutputWithPast):
+    image_outputs: object = None
 
 
 @functools.lru_cache(maxsize=1)
@@ -127,6 +136,20 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _flce_chunk_mem_const(hidden_states: torch.Tensor, vocab_size: int) -> int:
+    """Liger's ``chunk_mem_const=1`` caps transient logits at ``BT * H`` elements (32-row chunks at ``BT=1024,
+    V=131072``), reading ``lm_head.weight`` 32 times on short rows; size it to the ~1 GiB logit-chunk budget."""
+    hidden_size = max(hidden_states.shape[-1], 1)
+    rows = hidden_states.numel() // hidden_size
+    per_elem = max(hidden_states.element_size(), 1)
+    budget_rows = max(1, max(1, 8 // per_elem) * logit_chunk_rows(vocab_size))
+    target_rows = 1 << (budget_rows.bit_length() - 1)
+    if rows <= target_rows:
+        return max(1, (vocab_size + hidden_size - 1) // hidden_size)
+    desired_chunks = (rows + target_rows - 1) // target_rows
+    return max(1, vocab_size // (desired_chunks * hidden_size))
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -144,40 +167,97 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    vocab_size, hidden_size = model.lm_head.weight.shape
+    loss_kwargs = {"chunk_mem_const": _flce_chunk_mem_const(fused_hidden_states, vocab_size), **kwargs}
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
         labels=labels,
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
-        **kwargs,
+        hidden_size=hidden_size,
+        **loss_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
 
 
-def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
+def _default_lce_template(
+    self,
+    input_ids: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    inputs_embeds: torch.FloatTensor | None = None,
+    labels: torch.LongTensor | None = None,
+    use_cache: bool | None = None,
+    logits_to_keep: int | torch.Tensor = 0,
+    skip_logits: bool | None = None,
+    **kwargs,
+):
+    """Parameter template when no upstream head ``forward`` is given."""
+
+
+_DEFAULT_LCE_SIGNATURE = inspect.signature(_default_lce_template)
+
+
+def _lce_signature(original_forward: Callable | None) -> tuple[inspect.Signature, Callable | None]:
+    """The signature the fused head exposes, keeping a multimodal wrapper's image parameters and positional order while
+    adding ``skip_logits`` and leaving ``output_router_logits`` to ``**kwargs``."""
+    if original_forward is None:
+        return _DEFAULT_LCE_SIGNATURE, None
+    unpatched = getattr(original_forward, _UNPATCHED_FORWARD_ATTR, original_forward)
+    if inspect.ismethod(unpatched):
+        unpatched = unpatched.__func__
+    params = [p for name, p in inspect.signature(unpatched).parameters.items() if name != "output_router_logits"]
+    names = {p.name for p in params}
+    var_kw = next((i for i, p in enumerate(params) if p.kind == inspect.Parameter.VAR_KEYWORD), len(params))
+    extra = []
+    if "logits_to_keep" not in names:
+        extra.append(inspect.Parameter("logits_to_keep", inspect.Parameter.KEYWORD_ONLY, default=0))
+    if "skip_logits" not in names:
+        extra.append(inspect.Parameter("skip_logits", inspect.Parameter.KEYWORD_ONLY, default=None))
+    if var_kw == len(params):
+        extra.append(inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD))
+    return inspect.Signature(params[:var_kw] + extra + params[var_kw:]), unpatched
+
+
+def build_lce_forward(
+    router_aux_loss_in_head: bool = False,
+    fp32_logits: bool = False,
+    original_forward: Callable | None = None,
+) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
     (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
     objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
     backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    signature, unpatched = _lce_signature(original_forward)
+    self_param_name = next(iter(signature.parameters))
+    var_kw_name = next(p.name for p in signature.parameters.values() if p.kind == inspect.Parameter.VAR_KEYWORD)
 
     @takes_legacy_cache_names
-    def lce_forward(
-        self,
-        input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        cache=None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        labels: torch.LongTensor | None = None,
-        use_cache: bool | None = None,
-        logits_to_keep: int | torch.Tensor = 0,
-        skip_logits: bool | None = None,
-        **kwargs,
-    ) -> LigerMoeCausalLMOutputWithPast:
+    def lce_forward(self, *args, **kwargs):
+        if args:
+            bound = signature.bind(self, *args, **kwargs)
+            merged = dict(bound.arguments)
+            merged.pop(self_param_name, None)
+            extra_kw = merged.pop(var_kw_name, {})
+            kwargs = {**merged, **extra_kw}
+        input_ids = kwargs.pop("input_ids", None)
+        attention_mask = kwargs.pop("attention_mask", None)
+        position_ids = kwargs.pop("position_ids", None)
+        cache = kwargs.pop("cache", None)
+        inputs_embeds = kwargs.pop("inputs_embeds", None)
+        labels = kwargs.pop("labels", None)
+        use_cache = kwargs.pop("use_cache", None)
+        logits_to_keep = kwargs.pop("logits_to_keep", 0)
+        skip_logits = kwargs.pop("skip_logits", None)
+        return_dict = kwargs.pop("return_dict", None)
+        if return_dict is None:
+            return_dict = getattr(self.config, "use_return_dict", True)
+        if not getattr(self.config, "use_return_dict", True):
+            kwargs["return_dict"] = True
         shift_labels = kwargs.pop("shift_labels", None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
@@ -217,17 +297,25 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        return LigerMoeCausalLMOutputWithPast(
-            loss=loss,
-            aux_loss=None,
-            token_accuracy=token_accuracy,
-            logits=logits,
-            cache=getattr(outputs, cache_name),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=getattr(outputs, "router_logits", None),
-        )
+        output_kwargs = {
+            "loss": loss,
+            "aux_loss": None,
+            "token_accuracy": token_accuracy,
+            "logits": logits,
+            "cache": getattr(outputs, cache_name),
+            "hidden_states": outputs.hidden_states,
+            "attentions": outputs.attentions,
+            "router_logits": getattr(outputs, "router_logits", None),
+        }
+        if hasattr(outputs, "image_outputs"):
+            output = _LigerWrapperCausalLMOutput(**output_kwargs, image_outputs=outputs.image_outputs)
+        else:
+            output = LigerMoeCausalLMOutputWithPast(**output_kwargs)
+        return output if return_dict else output.to_tuple()
 
+    lce_forward.__signature__ = signature
+    if unpatched is not None:
+        setattr(lce_forward, _UNPATCHED_FORWARD_ATTR, unpatched)
     return lce_forward
 
 
@@ -264,6 +352,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=_flce_chunk_mem_const(fused_hidden, weight.shape[0]),
     )
     return result.loss, result.predicted_tokens
 

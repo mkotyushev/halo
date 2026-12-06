@@ -17,6 +17,7 @@ from huggingface_hub.constants import HF_HUB_CACHE
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
 
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -194,6 +195,21 @@ def test_every_declared_class_exists(subtests):
                 assert isinstance(getattr(module, name, None), type), (
                     f"{spec.modeling_module} defines no class {name!r}"
                 )
+            for head in spec.wrapper_heads:
+                wrapper_module = importlib.import_module(head.modeling_module)
+                assert isinstance(getattr(wrapper_module, head.class_name, None), type), (
+                    f"{head.modeling_module} defines no class {head.class_name!r}"
+                )
+
+
+def test_a_wrapper_head_is_the_class_its_checkpoints_load_as(subtests):
+    """Dispatch keys the wrapper head on the checkpoint's root ``model_type``; a different class there would leave the
+    loaded head unpatched while the fused loss reports as applied."""
+    heads = {head for spec in LIGER_FAMILY_SPECS for head in spec.wrapper_heads}
+    assert heads, "no Liger family spec declares a wrapper head"
+    for head in heads:
+        with subtests.test(head.model_type):
+            assert MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES.get(head.model_type) == head.class_name
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
@@ -358,9 +374,13 @@ def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
     for spec in specs:
         with subtests.test(spec.model_types[0]):
             module = importlib.import_module(spec.modeling_module)
-            for name in spec.causal_lm:
+            heads = [(getattr(module, name), name) for name in spec.causal_lm] + [
+                (getattr(importlib.import_module(head.modeling_module), head.class_name), head.class_name)
+                for head in spec.wrapper_heads
+            ]
+            for cls, name in heads:
                 allowed = _declared_head_attributes(spec, name)
-                between = _attributes_between_head_and_loss(_forward_ast(getattr(module, name)), name)
+                between = _attributes_between_head_and_loss(_forward_ast(cls), name)
                 assert between <= allowed, (
                     f"{name}.forward applies {sorted(between - allowed)} between lm_head and the loss; the "
                     f"fused loss replaces both and would drop it. Declare it on the spec or drop causal_lm."
