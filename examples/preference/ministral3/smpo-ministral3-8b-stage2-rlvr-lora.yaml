@@ -1,0 +1,66 @@
+# Stage-2 Verifiable Spatial RLVR via Stock Halo VLM-SMPO (LM-only LoRA over frozen Stage-1 ViT+Projector).
+# Trained on on-policy GroundingPI-mined (chosen, rejected) pairs from Stage-1 pure WiSE-FT (1.00, 0.65).
+# See agent-docs/models/ministral3.md and agent-docs/training-methods/preference/smpo.md.
+# Launch: torchrun --nproc_per_node=1 scripts/training/preference/smpo.py <this config>
+
+# --- Model ---
+model_name_or_path: /mnt/halo/phase3/e030_wiseft_v100_l065
+use_liger_kernel: false
+
+# --- Dataset ---
+dataset: /mnt/halo/phase4/e032_r1_smpo_pairs/hf_dataset
+
+# --- PEFT (LM-only LoRA: preserves Stage-1 Pixtral ViT+Projector and protects general retention) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- SMPO Hyperparameters ---
+# chosen_sft_ratio: 1.0 anchors SFT strictly on verified non-looping chosen completions (0% SFT on rejected loops).
+beta: 1.0
+loss_type: smooth_lower_bound
+use_margin_schedule: true
+initial_margin: 0.05
+target_margin: 0.35
+chosen_sft_ratio: 1.0
+lower_clip_percentile: 0.02
+min_log_prob: -2.3
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 8
+num_train_epochs: 2.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 15
+weight_decay: 0.01
+max_grad_norm: 1.0
+seed: 42
+
+# --- Sequence Lengths ---
+# Pixtral native 1008px image expands to ~1296 tokens; max_prompt_length=2560 leaves 1536 tokens for dense JSON boxes.
+max_length: 4096
+max_prompt_length: 2560
+
+# --- Output ---
+output_dir: /mnt/halo/phase4/e032_r1_smpo_lora
+eval_strategy: steps
+eval_steps: 50
+save_strategy: steps
+save_steps: 100
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+dataset_num_proc: 4
