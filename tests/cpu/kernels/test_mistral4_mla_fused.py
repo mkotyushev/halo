@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import types
 
+import pytest
 import torch
 
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -289,6 +290,4 @@ print("PATCH_FINDINGS:" + "|".join(findings))
 
 
 if __name__ == "__main__":
-    import pytest
-
     raise SystemExit(pytest.main([__file__, "-v"]))
