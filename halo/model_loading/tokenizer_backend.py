@@ -3,7 +3,9 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 if TYPE_CHECKING:
@@ -28,6 +30,10 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+# Extra whitespace-only probe for bulk-encoder equivalence verification.
+_WHITESPACE_PROBE = "   \n\t\r\n   "
+
+_bulk_encoders: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -115,6 +121,62 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                         f"{expected[:10]}... != {actual[:10]}... "
                         f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
                     )
+
+
+def unwrap_tokenizer_proxy(tokenizer: Any) -> Any:
+    """Return the underlying HF tokenizer when wrapped in :class:`GigatokenTokenizerProxy`."""
+    if type(tokenizer) is GigatokenTokenizerProxy:
+        return object.__getattribute__(tokenizer, "_wrapped")
+    return tokenizer
+
+
+def _verify_bulk_encoder_equivalence(tokenizer: PreTrainedTokenizer, encoder: Any) -> bool:
+    """Verify ``encoder.encode_batch`` matches ``tokenizer(..., add_special_tokens=False)`` on every probe."""
+    probes = [*_equivalence_probes(tokenizer), _WHITESPACE_PROBE]
+    encoded = encoder.encode_batch(probes, parallel=False)
+    offsets = encoded.layout.offsets.data
+    content = encoded.layout.content.data
+    for idx, text in enumerate(probes):
+        expected = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        actual = content[int(offsets[idx]) : int(offsets[idx + 1])].tolist()
+        if actual != expected:
+            logger.debug(
+                "gigatoken bulk encoder diverges from HF tokenizer (%s) on probe %r: %s... != %s...",
+                getattr(tokenizer, "name_or_path", type(tokenizer).__name__),
+                text[:60],
+                expected[:10],
+                actual[:10],
+            )
+            return False
+    return True
+
+
+def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Any | None:
+    """Return a probe-verified ``gigatoken.Tokenizer`` for bulk Arrow encoding, or ``None`` if unavailable."""
+    if gigatoken is None:
+        return None
+    inner = unwrap_tokenizer_proxy(tokenizer)
+    if getattr(inner, "backend_tokenizer", None) is None:
+        return None
+    with contextlib.suppress(TypeError):
+        if inner in _bulk_encoders:
+            return _bulk_encoders[inner]
+    try:
+        encoder = gigatoken.Tokenizer(inner)
+    except Exception as exc:
+        logger.debug("gigatoken bulk encoder init failed for %s: %s", getattr(inner, "name_or_path", None), exc)
+        return None
+    if not hasattr(encoder, "encode_batch"):
+        return None
+    try:
+        equivalent = _verify_bulk_encoder_equivalence(inner, encoder)
+    except Exception as exc:
+        logger.debug("gigatoken bulk encoder probe failed for %s: %s", getattr(inner, "name_or_path", None), exc)
+        equivalent = False
+    resolved = encoder if equivalent else None
+    with contextlib.suppress(TypeError):
+        _bulk_encoders[inner] = resolved
+    return resolved
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:
