@@ -12,7 +12,7 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.cross_entropy import _flce_chunk_mem_const
+from halo.model_loading.liger.cross_entropy import _flce_chunk_mem_const, build_lce_forward
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, MISTRAL3_WRAPPER_HEAD
 from tests.common.repo import probe_findings
 
@@ -118,17 +118,51 @@ def test_flce_chunk_budget_avoids_short_row_splitting_and_caps_long_rows():
         assert chunk_rows * 131072 * 2 <= 1 << 30, f"S={seq_len} chunk {chunk_rows} exceeds 1 GiB"
 
 
+def test_positional_legacy_past_key_values_does_not_collide_with_backbone_cache():
+    """A positional ``past_key_values`` on a legacy head signature binds once and never doubles up on ``self.model``."""
+    sentinel_cache = object()
+    seen = {}
+
+    class _Backbone(torch.nn.Module):
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None, **kwargs):
+            seen["past_key_values"] = past_key_values
+            seen["extra"] = kwargs
+            return types.SimpleNamespace(
+                last_hidden_state=torch.zeros(1, 3, 4),
+                past_key_values=past_key_values,
+                hidden_states=None,
+                attentions=None,
+            )
+
+    class _LegacyHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(use_return_dict=True)
+            self.model = _Backbone()
+            self.lm_head = torch.nn.Linear(4, 8, bias=False)
+
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None, **kwargs):
+            raise AssertionError("patched forward should run instead")
+
+    model = _LegacyHead().eval()
+    patched = build_lce_forward(original_forward=_LegacyHead.forward)
+    ids = torch.zeros(1, 3, dtype=torch.long)
+    out = patched(model, ids, None, None, sentinel_cache)
+    assert seen["past_key_values"] is sentinel_cache
+    assert "past_key_values" not in seen["extra"] and "cache" not in seen["extra"]
+    assert out.past_key_values is sentinel_cache and out.logits.shape == (1, 3, 8)
+
+
 # Runs in a fresh interpreter: installing the fused forward rebinds transformers' classes for the rest of the process.
 # The fused branch scores through Liger's Triton kernel, so it is stood in for by the same loss in torch: what is
 # checked is which hidden states, head and labels the wrapper hands it.
 _PARITY_SCRIPT = """
 import inspect, torch
 import torch.nn.functional as F
-from transformers.models.mistral3.modeling_mistral3 import Mistral3ForConditionalGeneration
+from transformers import Mistral3Config, Mistral3ForConditionalGeneration, MistralConfig, PixtralVisionConfig
 
-from halo.model_loading.liger import cross_entropy
+from halo.model_loading.liger import cross_entropy, dispatch
 from tests.common.composite_rows import _pixel_row, _point_at_token, composite_model_and_rows, text_row
-from tests.common.liger_appliers import liger_applier
 from tests.common.tiny_models import TINY_MINISTRAL3_VLM_FAMILY, tiny_family_model
 
 
@@ -187,10 +221,10 @@ reference = {
 }
 
 failures = []
-for tower in models:
-    applier = liger_applier(tower)
-    names = set(inspect.signature(applier).parameters) - {"model"}
-    applier(**{name: name == "fused_linear_cross_entropy" for name in names})
+for tower, (model, _) in models.items():
+    dispatch.apply_liger_kernel(
+        model.config, {"fused_linear_cross_entropy": True, "cross_entropy": False, "rms_norm": False, "swiglu": False}
+    )
 patched = Mistral3ForConditionalGeneration.forward
 if patched is original:
     failures.append("the applier left Mistral3ForConditionalGeneration.forward unpatched")
@@ -200,7 +234,15 @@ for required in ("pixel_values", "image_sizes", "mm_encoder_outputs", "logits_to
         failures.append(f"patched signature dropped {required!r}")
 if "output_router_logits" in sig_params:
     failures.append("patched signature exposed output_router_logits")
-cross_entropy.LigerForCausalLMLoss = torch_fused_loss
+fused_calls = []
+
+
+def tracked_fused_loss(*args, **kwargs):
+    fused_calls.append(True)
+    return torch_fused_loss(*args, **kwargs)
+
+
+cross_entropy.LigerForCausalLMLoss = tracked_fused_loss
 
 for (tower, case), (ref_out, ref_grads) in reference.items():
     model, cases = models[tower]
@@ -245,6 +287,33 @@ for (tower, case), (ref_out, ref_grads) in reference.items():
             failures.append(f"{tower}/S13: eval logits_to_keep=3 returned {getattr(eval_out.logits, 'shape', None)}")
         if not isinstance(tup_out, tuple) or not torch.equal(tup_out[0], ref_out.logits):
             failures.append(f"{tower}/S13: return_dict=False did not return the logits tuple")
+
+# Same-process isolation: a later Mistral3ForConditionalGeneration wrapping a `mistral` tower or loaded with
+# use_liger_kernel=False (no applied flag on its config) must stay on the unpatched forward and never invoke FLCE.
+fused_calls.clear()
+unfused_mistral4 = composite_model_and_rows("mistral3")[0].train()
+unfused_mistral4.config.text_config.max_position_embeddings = 1024
+ids = torch.randint(16, unfused_mistral4.config.text_config.vocab_size, (1, 7))
+unfused_out = unfused_mistral4(input_ids=ids, labels=ids)
+if unfused_out.logits is None or unfused_out.loss is None or fused_calls:
+    failures.append(f"use_liger_kernel=False Mistral3(mistral4) leaked into FLCE (calls={len(fused_calls)})")
+
+small3_cfg = Mistral3Config(
+    vision_config=PixtralVisionConfig(
+        hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, image_size=28, patch_size=14
+    ),
+    text_config=MistralConfig(
+        vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+        num_key_value_heads=2, head_dim=8,
+    ),
+    image_token_index=10,
+)
+dispatch.apply_liger_kernel(small3_cfg, {"rms_norm": False, "rope": False, "swiglu": False, "cross_entropy": False})
+small3 = Mistral3ForConditionalGeneration(small3_cfg).train()
+ids3 = torch.randint(16, 64, (1, 7))
+small3_out = small3(input_ids=ids3, labels=ids3)
+if small3_out.logits is None or small3_out.loss is None or fused_calls:
+    failures.append(f"same-process Mistral3(mistral) leaked into FLCE (calls={len(fused_calls)})")
 print("FAILURES:" + "|".join(failures))
 """
 

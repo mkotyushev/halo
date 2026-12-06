@@ -221,7 +221,13 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         for head in spec.wrapper_heads:
             wrapper_cls = _named_class(importlib.import_module(head.modeling_module), head.class_name, spec)
             patch_layer_forward(
-                wrapper_cls, build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, wrapper_cls.forward)
+                wrapper_cls,
+                build_lce_forward(
+                    spec.router_aux_loss_in_head,
+                    spec.fp32_logits,
+                    wrapper_cls.forward,
+                    require_applied_flag=True,
+                ),
             )
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.fused_heads)})")
 

@@ -27,6 +27,15 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Stashed on a patched head forward so a second application preserves the unpatched class's signature.
 _UNPATCHED_FORWARD_ATTR = "_halo_lce_unpatched_forward"
+# The effective Liger config the classes were patched with, stamped run-scoped on ``model.config`` for the
+# post-load TRL flag reconciliation and shared-wrapper gating to read back.
+LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
+
+
+def fused_loss_applied(model_config) -> bool:
+    """Whether the classes were patched with ``fused_linear_cross_entropy`` on."""
+    applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
+    return bool(applied.get("fused_linear_cross_entropy"))
 
 
 @dataclass
@@ -226,18 +235,25 @@ def build_lce_forward(
     router_aux_loss_in_head: bool = False,
     fp32_logits: bool = False,
     original_forward: Callable | None = None,
+    *,
+    require_applied_flag: bool = False,
 ) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
     (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
     objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
-    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one.
+    ``require_applied_flag`` delegates back to ``original_forward`` for instances whose config does not record
+    ``fused_linear_cross_entropy: True`` (a shared multimodal wrapper instantiated later for an unfused tower or with
+    ``use_liger_kernel=False``)."""
     signature, unpatched = _lce_signature(original_forward)
     self_param_name = next(iter(signature.parameters))
     var_kw_name = next(p.name for p in signature.parameters.values() if p.kind == inspect.Parameter.VAR_KEYWORD)
 
     @takes_legacy_cache_names
     def lce_forward(self, *args, **kwargs):
+        if require_applied_flag and unpatched is not None and not fused_loss_applied(self.config):
+            return unpatched(self, *args, **kwargs)
         if args:
             bound = signature.bind(self, *args, **kwargs)
             merged = dict(bound.arguments)
@@ -247,7 +263,11 @@ def build_lce_forward(
         input_ids = kwargs.pop("input_ids", None)
         attention_mask = kwargs.pop("attention_mask", None)
         position_ids = kwargs.pop("position_ids", None)
-        cache = kwargs.pop("cache", None)
+        cache_name = resolve_cache_name(self.model.forward)
+        cache = kwargs.pop(cache_name, None)
+        other_cache = kwargs.pop("past_key_values" if cache_name == "cache" else "cache", None)
+        if cache is None:
+            cache = other_cache
         inputs_embeds = kwargs.pop("inputs_embeds", None)
         labels = kwargs.pop("labels", None)
         use_cache = kwargs.pop("use_cache", None)
@@ -269,7 +289,6 @@ def build_lce_forward(
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
-        cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -297,21 +316,29 @@ def build_lce_forward(
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        output_kwargs = {
-            "loss": loss,
-            "aux_loss": None,
-            "token_accuracy": token_accuracy,
-            "logits": logits,
-            "cache": getattr(outputs, cache_name),
-            "hidden_states": outputs.hidden_states,
-            "attentions": outputs.attentions,
-            "router_logits": getattr(outputs, "router_logits", None),
-        }
-        if hasattr(outputs, "image_outputs"):
-            output = _LigerWrapperCausalLMOutput(**output_kwargs, image_outputs=outputs.image_outputs)
-        else:
-            output = LigerMoeCausalLMOutputWithPast(**output_kwargs)
-        return output if return_dict else output.to_tuple()
+        if not return_dict or hasattr(outputs, "image_outputs"):
+            output = _LigerWrapperCausalLMOutput(
+                loss=loss,
+                aux_loss=None,
+                token_accuracy=token_accuracy,
+                logits=logits,
+                cache=getattr(outputs, cache_name),
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                router_logits=getattr(outputs, "router_logits", None),
+                image_outputs=getattr(outputs, "image_outputs", None),
+            )
+            return output if return_dict else output.to_tuple()
+        return LigerMoeCausalLMOutputWithPast(
+            loss=loss,
+            aux_loss=None,
+            token_accuracy=token_accuracy,
+            logits=logits,
+            cache=getattr(outputs, cache_name),
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
+        )
 
     lce_forward.__signature__ = signature
     if unpatched is not None:
