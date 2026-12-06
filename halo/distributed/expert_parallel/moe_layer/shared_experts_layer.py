@@ -130,10 +130,14 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             # -inf, not 0.0: scores are sigmoid(logits)+bias (positive), so a 0.0 fill leaves a group beatable.
             scores_for_select = scores_for_select.masked_fill(~score_mask.bool(), float("-inf"))
 
-        topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
-        topk_indices = self._apply_routing_replay(topk_indices)
-        topk_weights = gate_scores.gather(1, topk_indices)
+        if self._forced_topk_indices is None and scores_for_select is gate_scores:
+            topk_weights, topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)
+        else:
+            topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
+            topk_indices = self._apply_routing_replay(topk_indices)
+            topk_weights = gate_scores.gather(1, topk_indices)
         if self.norm_topk_prob:
             topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
+        if self.routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * self.routed_scaling_factor
         return topk_indices, topk_weights
