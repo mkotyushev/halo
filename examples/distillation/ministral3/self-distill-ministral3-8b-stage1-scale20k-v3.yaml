@@ -1,0 +1,71 @@
+# Stage-1 Full 20k Tri-End B2+B5 SFT on scale_20k_v3 (Fix B, verified by E039):
+#   - 20,299 train / 516 test rows (0 eval collisions, lossless JPEG Arrow map, max_length=4096)
+#   - Uniform 1..10 bare-int calibration anchor (400 rows = 40/int, 0 rows >=11 -> cured CountBench to 71.6% at 5k)
+#   - 2,750 single-class openimages_det (+800 multi-instance) + 3,997 dense 672-1540px multi-class OD
+#   - Offline C-RADIOv4-H + UNVEIL SAM3-KLAL + B4 presence + B5 concept-end (L12+L24) spatial targets
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=1 scripts/training/distillation/self_distill.py examples/distillation/ministral3/self-distill-ministral3-8b-stage1-scale20k-v3.yaml
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false
+use_peft: false
+
+# --- Dataset (Full scale_20k_v3: 20,299 train / 516 test) ---
+dataset: /outputs/scale_20k_v3/hf_dataset
+conversation_field: messages
+images_field: images
+assistant_message_template: "[/INST]"
+
+# --- Selective Vision Unfreezing (top-8 Pixtral blocks 16..23 + multi_modal_projector) ---
+freeze_projector: false
+freeze_layers_patterns:
+  - "*vision_tower.patch_conv*"
+  - "*vision_tower.ln_pre*"
+  - "*vision_tower.transformer.layers.[0-9].*"
+  - "*vision_tower.transformer.layers.1[0-5].*"
+vision_lr_scale: 0.40
+
+# --- Self-Distillation Anchor + Chunked Loss ---
+sdpg_beta_base: 0.0
+reference_kl_coef: 0.08
+use_chunked_distillation_loss: true
+
+# --- Arm B2+B5 Spatial + Concept-End Auxiliary Objectives & Retention Canaries ---
+spatial_targets_dir: /tmp/halo/scale_20k_v3_spatial_targets
+spatial_task_type_field: task_type
+klal_coef: 0.1
+klal_layers: [16, 20, 24, 28]
+presence_aux_coef: 0.1
+vfm_pre_coef: 0.1
+vfm_post_coef: 0.15
+vfm_fg_weight_alpha: 2.0
+concept_aux_coef: 0.08
+vis_anchor_coef: 0.15
+stratify_eval_by_task_type: true
+retention_canary_doc_anchors: /outputs/scale_20k_spatial_targets/doc_canary_anchors.pt
+
+# --- Training (2 epochs @ eff_bs=32 -> 1,270 steps, max_length=4096) ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 8
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 50
+num_train_epochs: 2
+max_length: 4096
+packing: false
+weight_decay: 0.01
+
+# --- Eval, Save & Logging ---
+output_dir: checkpoints/stage1-scale20k-v3-b2-b5
+overwrite_output_dir: true
+eval_strategy: epoch
+save_strategy: epoch
+save_only_model: true
+logging_steps: 10
+logging_first_step: true
+enable_efficiency_metrics: true
+dataloader_num_workers: 4
+remove_unused_columns: false
