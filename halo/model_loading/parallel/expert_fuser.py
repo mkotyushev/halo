@@ -7,15 +7,18 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn as nn
 from safetensors import safe_open
 
-from halo.checkpoint.reading import StreamingCheckpointReader
+from halo.checkpoint.reading import StreamingCheckpointReader, header_nbytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import reject_fp8_tensor
+from halo.model_loading.lazy_safetensors.device_staging import stream_reads_to_device
 from halo.model_loading.lazy_safetensors.materialization import assign_tensor_to_model, verify_loaded_shape
 from halo.model_loading.parallel.lazy_plan import PER_EXPERT_KEY_PATTERN
 from halo.models.moe.family_specs import per_expert_fusion_map
@@ -180,7 +183,8 @@ class ExpertFuser:
         reader: StreamingCheckpointReader | None = None,
         preserve_parameters: bool = False,
     ) -> set[str]:
-        """Fuse and assign every task; returns the model keys assigned, for the caller to unplan."""
+        """Fuse and assign every task; returns the model keys assigned, for the caller to unplan. Without ``reader``,
+        the per-expert reads are host views staged onto ``device`` ahead of their task's fuse."""
         if not tasks:
             return set()
 
@@ -188,7 +192,7 @@ class ExpertFuser:
             reader
             if reader is not None
             else {
-                shard_file: safe_open(os.path.join(model_path, shard_file), framework="pt", device=device)
+                shard_file: safe_open(os.path.join(model_path, shard_file), framework="pt", device="cpu")
                 for shard_file in set().union(*(task.shard_files for task in tasks))
             }
         )
@@ -197,51 +201,89 @@ class ExpertFuser:
         try:
             for task in tasks:
                 self.validate_task(task)
-                tensor = (
-                    self._fuse_gate_up(task, handles) if task.kind == "gate_up" else self._fuse_single(task, handles)
-                )
-                verify_loaded_shape(
-                    model,
-                    task.model_key,
-                    f"{len(task.experts)} fused per-expert checkpoint keys",
-                    tensor,
-                    shard_dim=0,
-                    shard_len=self.ep_end - self.ep_start,
-                )
-                reject_fp8_tensor(task.model_key, tensor, dtype)
-                if dtype is not None and tensor.is_floating_point():
-                    target_device = model.get_parameter(task.model_key).device if preserve_parameters else device
-                    tensor = tensor.to(
-                        device=target_device, dtype=torch.float32 if task.model_key in keep_fp32 else dtype
+            staged_stream = (
+                closing((task, self._read_task(task, handles)) for task in tasks)
+                if reader is not None
+                else closing(
+                    stream_reads_to_device(
+                        tasks,
+                        partial(self._read_task, handles=handles),
+                        torch.device(device),
+                        cost=partial(self._task_bytes, handles=handles),
                     )
+                )
+            )
+            with staged_stream as staged:
+                for task, tensors in staged:
+                    target_device = (
+                        model.get_parameter(task.model_key).device if preserve_parameters else torch.device(device)
+                    )
+                    if reader is not None and target_device.type == "cuda":
+                        tensors = {key: value.to(device=target_device) for key, value in tensors.items()}
+                    tensor = (
+                        self._fuse_gate_up(task, tensors)
+                        if task.kind == "gate_up"
+                        else self._fuse_single(task, tensors)
+                    )
+                    verify_loaded_shape(
+                        model,
+                        task.model_key,
+                        f"{len(task.experts)} fused per-expert checkpoint keys",
+                        tensor,
+                        shard_dim=0,
+                        shard_len=self.ep_end - self.ep_start,
+                    )
+                    reject_fp8_tensor(task.model_key, tensor, dtype)
+                    if dtype is not None and tensor.is_floating_point():
+                        tensor = tensor.to(
+                            device=target_device, dtype=torch.float32 if task.model_key in keep_fp32 else dtype
+                        )
 
-                assign_tensor_to_model(model, task.model_key, tensor, preserve_parameter=preserve_parameters)
-                fused_keys.add(task.model_key)
+                    assign_tensor_to_model(model, task.model_key, tensor, preserve_parameter=preserve_parameters)
+                    fused_keys.add(task.model_key)
         finally:
             if reader is None:
                 handles.clear()
 
         return fused_keys
 
-    def _fuse_gate_up(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> torch.Tensor:
-        """The gate and up halves (resolved by position) → ``gate_up_proj [E_local, 2M, H]``."""
-        slices = []
-        for expert_idx in sorted(task.experts):
-            by_pos = {per_expert_fusion_map()[s][1]: entry for s, entry in task.experts[expert_idx].items()}
-            gate = self._read_tensor(handles, *by_pos[0])
-            up = self._read_tensor(handles, *by_pos[1])
-            slices.append(torch.cat([gate, up], dim=0))
-        return torch.stack(slices, dim=0)
-
-    def _fuse_single(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> torch.Tensor:
-        """The one projection of a kind (``down_proj`` or ``w2`` ``[E_local, H, M]``, a gateless ``up_proj``) stacked."""
-        return torch.stack(
-            [self._read_tensor(handles, *next(iter(task.experts[idx].values()))) for idx in sorted(task.experts)],
-            dim=0,
+    @staticmethod
+    def _task_bytes(task: FusionTask, *, handles: dict) -> int:
+        return sum(
+            header_nbytes(handles[shard].get_slice(key))
+            for suffixes in task.experts.values()
+            for key, shard in suffixes.values()
         )
 
-    @staticmethod
-    def _read_tensor(handles: dict | StreamingCheckpointReader, key: str, shard: str) -> torch.Tensor:
+    def _read_task(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> dict[str, torch.Tensor]:
+        """Every checkpoint tensor ``task`` stacks, by disk key, once the task validates."""
+        self.validate_task(task)
         if isinstance(handles, StreamingCheckpointReader):
-            return handles.get(key)
-        return handles[shard].get_slice(key)[...]
+            return {key: handles.get(key) for key in task.disk_keys}
+        return {
+            key: handles[shard].get_slice(key)[...]
+            for suffixes in task.experts.values()
+            for key, shard in suffixes.values()
+        }
+
+    def _fuse_gate_up(self, task: FusionTask, source: dict | StreamingCheckpointReader) -> torch.Tensor:
+        """The gate and up halves (resolved by position) → ``gate_up_proj [E_local, 2M, H]``."""
+        tensors = source if self._holds_tensors(source) else self._read_task(task, source)
+        pairs = []
+        for expert_idx in sorted(task.experts):
+            by_pos = {per_expert_fusion_map()[s][1]: key for s, (key, _) in task.experts[expert_idx].items()}
+            pairs.append((tensors[by_pos[0]], tensors[by_pos[1]]))
+        first_shape = pairs[0][0].shape
+        if all(gate.shape == first_shape and up.shape == first_shape for gate, up in pairs):
+            stacked = torch.stack([half for pair in pairs for half in pair], dim=0)
+            return stacked.view(len(pairs), 2 * first_shape[0], *first_shape[1:])
+        return torch.stack([torch.cat(pair, dim=0) for pair in pairs], dim=0)
+
+    def _fuse_single(self, task: FusionTask, source: dict | StreamingCheckpointReader) -> torch.Tensor:
+        """The one projection of a kind (``down_proj`` or ``w2`` ``[E_local, H, M]``, a gateless ``up_proj``) stacked."""
+        tensors = source if self._holds_tensors(source) else self._read_task(task, source)
+        return torch.stack([tensors[next(iter(task.experts[idx].values()))[0]] for idx in sorted(task.experts)], dim=0)
+
+    @staticmethod
+    def _holds_tensors(source: dict | StreamingCheckpointReader) -> bool:
+        return isinstance(source, dict) and (not source or isinstance(next(iter(source.values())), torch.Tensor))

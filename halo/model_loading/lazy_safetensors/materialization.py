@@ -6,8 +6,10 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -22,6 +24,7 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
 from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.device_staging import stream_reads_to_device
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
@@ -126,15 +129,57 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
         setattr(owner, attr, tensor)
 
 
+def _staged_read(staged: dict[str, torch.Tensor], disk_key: str, _plan: WeightPlan) -> torch.Tensor:
+    return staged[disk_key]
+
+
+def _plan_stage_dtype(
+    target: object,
+    plan: WeightPlan,
+    dtype: torch.dtype | None,
+    keep_fp32: frozenset[str],
+    pinned: frozenset[str],
+) -> torch.dtype | None:
+    """Dtype to cast a plain plan's >=2-byte float read into while staging; ``None`` when ``plan.ops`` run first."""
+    if plan.ops or not isinstance(target, torch.Tensor) or not target.is_floating_point():
+        return None
+    if isinstance(target, nn.Parameter):
+        if dtype is None:
+            return None
+        return torch.float32 if plan.model_key in keep_fp32 else dtype
+    if plan.model_key in pinned:
+        return torch.float32
+    return None
+
+
+def _plan_stage_bytes(
+    model: nn.Module,
+    plan: WeightPlan,
+    dtype: torch.dtype | None,
+    keep_fp32: frozenset[str],
+    pinned: frozenset[str],
+) -> int:
+    target = _target_tensor(model, plan.model_key)
+    if not isinstance(target, torch.Tensor):
+        return 0
+    rows = plan.shard_end - plan.shard_start if plan.action == WeightAction.EXPERT_SHARD else None
+    elements = target.numel() if rows is None else target.numel() // target.shape[plan.shard_dim] * rows
+    stage_dtype = _plan_stage_dtype(target, plan, dtype, keep_fp32, pinned)
+    itemsize = stage_dtype.itemsize if stage_dtype is not None else target.element_size()
+    return elements * itemsize
+
+
 class SafetensorsWeightLoader:
     """Materializes weight plans from a checkpoint whose index is ``weight_map``. Plan-named shards open before any
-    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use."""
+    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use. On CUDA,
+    worker threads read and stage slices onto dedicated copy streams ahead of assignment."""
 
     def __init__(self, model_path: str, weight_map: dict[str, str], device: str = "cpu"):
         self._model_path = model_path
         self._weight_map = weight_map
         self._device = device
         self._handles: dict = {}
+        self._handles_lock = threading.Lock()
 
     def load_into_model(
         self,
@@ -152,37 +197,55 @@ class SafetensorsWeightLoader:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
             expert_sharded = 0
-            for plan in live:
-                # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, self._read)
-                sharded = plan.action == WeightAction.EXPERT_SHARD
-                verify_loaded_shape(
-                    model,
-                    plan.model_key,
-                    f"checkpoint key(s) {plan.disk_keys}",
-                    tensor,
-                    shard_dim=plan.shard_dim if sharded else None,
-                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
+            with closing(
+                stream_reads_to_device(
+                    live,
+                    self._read_plan,
+                    torch.device(self._device),
+                    cost=lambda plan: _plan_stage_bytes(model, plan, dtype, keep_fp32, pinned),
+                    dtype_of=lambda plan: _plan_stage_dtype(
+                        _target_tensor(model, plan.model_key), plan, dtype, keep_fp32, pinned
+                    ),
                 )
-                if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
-                    reject_fp8_tensor(plan.model_key, tensor, dtype)
-                    if dtype is not None:
-                        tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
-                elif tensor.is_floating_point() and plan.model_key in pinned:
-                    tensor = tensor.to(torch.float32)
-                assign_tensor_to_model(model, plan.model_key, tensor)
-                expert_sharded += sharded
+            ) as staged_plans:
+                for plan, staged in staged_plans:
+                    # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
+                    tensor = materialize_weight_plan(plan, partial(_staged_read, staged))
+                    sharded = plan.action == WeightAction.EXPERT_SHARD
+                    verify_loaded_shape(
+                        model,
+                        plan.model_key,
+                        f"checkpoint key(s) {plan.disk_keys}",
+                        tensor,
+                        shard_dim=plan.shard_dim if sharded else None,
+                        shard_len=plan.shard_end - plan.shard_start if sharded else None,
+                    )
+                    if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
+                        reject_fp8_tensor(plan.model_key, tensor, dtype)
+                        if dtype is not None:
+                            tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
+                    elif tensor.is_floating_point() and plan.model_key in pinned:
+                        tensor = tensor.to(torch.float32)
+                    assign_tensor_to_model(model, plan.model_key, tensor)
+                    expert_sharded += sharded
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             self._handles.clear()
 
+    def _read_plan(self, plan: WeightPlan) -> dict[str, torch.Tensor]:
+        return {key: self._read(key, plan) for key in plan.disk_keys}
+
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
-        if handle is None:
-            handle = self._handles[shard_file] = safe_open(
-                os.path.join(self._model_path, shard_file), framework="pt", device=self._device
-            )
-        return handle
+        if handle is not None:
+            return handle
+        with self._handles_lock:
+            handle = self._handles.get(shard_file)
+            if handle is None:
+                handle = self._handles[shard_file] = safe_open(
+                    os.path.join(self._model_path, shard_file), framework="pt", device="cpu"
+                )
+            return handle
 
     def _read(self, disk_key: str, plan: WeightPlan) -> torch.Tensor:
         """``disk_key`` read the way ``plan`` reads its own key: whole, or this rank's expert slice."""
