@@ -21,6 +21,8 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, LargeList, List, load_from_disk
 from datasets import Image as ImageFeature
 from datasets import fingerprint as hf_fingerprint
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -38,6 +40,7 @@ from halo.data.pipeline.map_column_types import (
     merge_retyped_columns,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.sequence_packing import pack_arrow_table
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -520,11 +523,30 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
-    starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+def _pack_batches(table: pa.Table, seq_length: int, strategy: str, num_proc: int = 1) -> pa.Table:
+    """Pack ``table`` across ``_PACK_BATCH_ROWS``-row batches via the in-memory Arrow packer."""
+    return pack_arrow_table(
+        table,
+        seq_length=seq_length,
+        strategy=strategy,
+        num_proc=num_proc,
+        batch_rows=_PACK_BATCH_ROWS,
+    )
+
+
+def _write_packed_cache(table: pa.Table, cache_path: str) -> Dataset:
+    """Write ``table`` atomically as a HuggingFace Arrow cache file and return the memory-mapped ``Dataset``."""
+    tmp_path = f"{cache_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        writer = ArrowWriter(path=tmp_path)
+        writer.write_table(table)
+        writer.finalize()
+        os.replace(tmp_path, cache_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    return Dataset.from_file(cache_path)
 
 
 def coordinated_pack(
@@ -544,25 +566,24 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+    caching = datasets.is_caching_enabled()
+    cache_path = os.path.join(ensure_cache_dir(), cache_file_name) if caching else None
 
-    def pack_rows(**operation_kwargs) -> Dataset:
+    def pack_rows() -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
-        )
+        if cache_path is not None and os.path.exists(cache_path):
+            return Dataset.from_file(cache_path)
+        table = documents.data.table
+        if documents._indices is not None:
+            table = table.take(documents._indices.table.column(0))
+        packed_table = _pack_batches(table, seq_length=seq_length, strategy=strategy, num_proc=num_proc)
+        if cache_path is not None:
+            return _write_packed_cache(packed_table, cache_path)
+        return Dataset(InMemoryTable(packed_table), fingerprint=cache_file_name)
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+    packed = run_load_rank_first(pack_rows, operation_name)
+    stamp_cache_key(packed, cache_file_name)
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 _MIN_SCATTER_ROWS_PER_WORKER = 2048
 # Batch size for the HF tokenizers encode_batch_fast fallback path.
 _HF_FALLBACK_BATCH_ROWS = 4096
+# Coalesce small Arrow string chunks up to this row count / byte budget (safely under StringArray's 2 GiB cap).
+_TARGET_COALESCE_ROWS = 16_384
+_MAX_COALESCE_BYTES = 1_500_000_000
 _INT32_MAX = int(np.iinfo(np.int32).max)
 
 
@@ -63,6 +66,34 @@ def _extract_string_column(dataset: Dataset, text_field: str) -> pa.ChunkedArray
     if dataset._indices is not None:
         col = pc.take(col, dataset._indices.table.column(0))
     return col
+
+
+def _coalesce_string_chunks(col: pa.ChunkedArray) -> list[pa.Array]:
+    """Coalesce small string chunks so bulk Rust encoding saturates threads without overflowing 32-bit offsets."""
+    non_empty = [chunk for chunk in col.chunks if len(chunk) > 0]
+    if len(non_empty) <= 1:
+        return non_empty
+
+    coalesced: list[pa.Array] = []
+    group: list[pa.Array] = []
+    group_rows = 0
+    group_bytes = 0
+    for chunk in non_empty:
+        chunk_bytes = chunk.nbytes
+        if group and (
+            group_bytes + chunk_bytes > _MAX_COALESCE_BYTES
+            or (group_rows >= _TARGET_COALESCE_ROWS and len(chunk) >= _TARGET_COALESCE_ROWS)
+        ):
+            coalesced.append(group[0] if len(group) == 1 else pa.concat_arrays(group))
+            group = []
+            group_rows = 0
+            group_bytes = 0
+        group.append(chunk)
+        group_rows += len(chunk)
+        group_bytes += chunk_bytes
+    if group:
+        coalesced.append(group[0] if len(group) == 1 else pa.concat_arrays(group))
+    return coalesced
 
 
 def _arrow_strings_to_awkward(chunk: pa.Array) -> Any:
@@ -329,9 +360,7 @@ def _build_tokenized_table(
 
     id_chunks: list[pa.Array] = []
     mask_chunks: list[pa.Array] = []
-    for chunk in col.chunks:
-        if len(chunk) == 0:
-            continue
+    for chunk in _coalesce_string_chunks(col):
         if bulk_encoder is not None:
             offsets, content = _encode_chunk_gigatoken(chunk, bulk_encoder, parallel=num_workers > 1)
         else:
@@ -389,7 +418,7 @@ def tokenize_text_dataset_batched(
         table, original_len, kept_len = _build_tokenized_table(dataset, tokenizer, config, split_name, num_proc)
         if cache_path is not None:
             return _write_arrow_cache(table, cache_path), original_len, kept_len
-        return Dataset(InMemoryTable(table)), original_len, kept_len
+        return Dataset(InMemoryTable(table), fingerprint=cache_file_name), original_len, kept_len
 
     tokenized, original_len, kept_len = run_load_rank_first(_run, operation_name)
     stamp_cache_key(tokenized, cache_file_name)

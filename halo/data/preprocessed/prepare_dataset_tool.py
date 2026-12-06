@@ -7,10 +7,14 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
+from datasets.table import InMemoryTable
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -20,20 +24,30 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
+from halo.model_loading.tokenizer_backend import find_bulk_encoder, load_bulk_encoder_from_path
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+# Cap direct in-memory Parquet reads so multi-GB files stay memory-mapped through ``datasets``.
+_MAX_IN_MEMORY_PARQUET_BYTES = 4 * 1024**3
 
 
 @dataclass
@@ -107,11 +121,32 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
+def _load_local_parquet(path: str) -> Dataset | None:
+    """Read a local ``.parquet`` file directly into an Arrow-backed ``Dataset``, skipping a redundant Arrow copy."""
+    source_type, _bucket, key = parse_dataset_source(path)
+    if source_type != "local" or not key.lower().endswith(".parquet") or not os.path.isfile(key):
+        return None
+    stat = os.stat(key)
+    if stat.st_size > _MAX_IN_MEMORY_PARQUET_BYTES:
+        return None
+    try:
+        table = pq.read_table(key, pre_buffer=True, use_threads=True)
+    except (pa.ArrowInvalid, OSError):
+        return None
+    key_sig = hashlib.md5(f"{os.path.abspath(key)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    cache_key = f"parquet_{key_sig}"
+    dataset = Dataset(InMemoryTable(table), fingerprint=cache_key)
+    stamp_cache_key(dataset, cache_key)
+    return dataset
+
+
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = _load_local_parquet(args.input)
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -344,8 +379,16 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        warm_text_encoder = not config.is_vlm and getattr(config, "mode", None) == "text"
+        with ThreadPoolExecutor(max_workers=2 if warm_text_encoder else 1) as pool:
+            dataset_future = pool.submit(load_input_dataset, args)
+            encoder_future = (
+                pool.submit(load_bulk_encoder_from_path, config.model_name_or_path) if warm_text_encoder else None
+            )
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            if encoder_future is not None:
+                find_bulk_encoder(tokenizer_or_processor, preloaded_encoder=encoder_future.result())
+            dataset = dataset_future.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

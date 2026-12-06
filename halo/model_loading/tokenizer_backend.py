@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -151,7 +152,33 @@ def _verify_bulk_encoder_equivalence(tokenizer: PreTrainedTokenizer, encoder: An
     return True
 
 
-def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Any | None:
+def load_bulk_encoder_from_path(model_name_or_path: str | None) -> Any | None:
+    """Build a ``gigatoken.Tokenizer`` directly from a local ``tokenizer.json``, or ``None`` if unavailable."""
+    if gigatoken is None or not model_name_or_path or not os.path.isdir(model_name_or_path):
+        return None
+    tokenizer_json = os.path.join(model_name_or_path, "tokenizer.json")
+    if not os.path.isfile(tokenizer_json) or not hasattr(gigatoken.Tokenizer, "from_json"):
+        return None
+    try:
+        with open(tokenizer_json, encoding="utf-8") as handle:
+            encoder = gigatoken.Tokenizer.from_json(handle.read())
+    except Exception as exc:
+        logger.debug("gigatoken from_json init failed for %s: %s", tokenizer_json, exc)
+        return None
+    return encoder if hasattr(encoder, "encode_batch") else None
+
+
+def _is_verified_bulk_encoder(inner: PreTrainedTokenizer, encoder: Any | None) -> bool:
+    if encoder is None or not hasattr(encoder, "encode_batch"):
+        return False
+    try:
+        return _verify_bulk_encoder_equivalence(inner, encoder)
+    except Exception as exc:
+        logger.debug("gigatoken bulk encoder probe failed for %s: %s", getattr(inner, "name_or_path", None), exc)
+        return False
+
+
+def find_bulk_encoder(tokenizer: PreTrainedTokenizer, *, preloaded_encoder: Any | None = None) -> Any | None:
     """Return a probe-verified ``gigatoken.Tokenizer`` for bulk Arrow encoding, or ``None`` if unavailable."""
     if gigatoken is None:
         return None
@@ -161,19 +188,20 @@ def find_bulk_encoder(tokenizer: PreTrainedTokenizer) -> Any | None:
     with contextlib.suppress(TypeError):
         if inner in _bulk_encoders:
             return _bulk_encoders[inner]
-    try:
-        encoder = gigatoken.Tokenizer(inner)
-    except Exception as exc:
-        logger.debug("gigatoken bulk encoder init failed for %s: %s", getattr(inner, "name_or_path", None), exc)
-        return None
-    if not hasattr(encoder, "encode_batch"):
-        return None
-    try:
-        equivalent = _verify_bulk_encoder_equivalence(inner, encoder)
-    except Exception as exc:
-        logger.debug("gigatoken bulk encoder probe failed for %s: %s", getattr(inner, "name_or_path", None), exc)
-        equivalent = False
-    resolved = encoder if equivalent else None
+
+    resolved: Any | None = None
+    candidate = preloaded_encoder or load_bulk_encoder_from_path(getattr(inner, "name_or_path", None))
+    if _is_verified_bulk_encoder(inner, candidate):
+        resolved = candidate
+    else:
+        try:
+            fallback = gigatoken.Tokenizer(inner)
+        except Exception as exc:
+            logger.debug("gigatoken bulk encoder init failed for %s: %s", getattr(inner, "name_or_path", None), exc)
+            fallback = None
+        if _is_verified_bulk_encoder(inner, fallback):
+            resolved = fallback
+
     with contextlib.suppress(TypeError):
         _bulk_encoders[inner] = resolved
     return resolved
