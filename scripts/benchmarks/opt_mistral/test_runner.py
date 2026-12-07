@@ -96,6 +96,7 @@ def test_reference_kit_untouched_and_no_forbidden_init_files() -> None:
 def test_rows_yaml_schema_and_pinned_revisions() -> None:
     rows = runner.load_rows()
     expected = {
+        "ministral-3-8b-sft-full-1gpu",
         "ministral-3-8b-sft-lora-1gpu",
         "ministral-3-8b-sft-fsdp8",
         "devstral-small-2-24b-sft-fsdp8",
@@ -333,3 +334,31 @@ def test_mocked_run_row_with_unlocked_head_max_and_ablate(tmp_path: Path, monkey
     ablation = json.loads((ablate_out / "ablation.json").read_text(encoding="utf-8"))
     assert set(ablation["results"]) == {"prep", "load", "sft"}
     assert ablation["results"]["sft"]["unlocked_head_max"][0]["head_max_batch"] == 4
+
+
+def test_phase2b_suite_yaml_references_valid_rows() -> None:
+    suite_path = runner.REPO_ROOT / "scripts" / "benchmarks" / "opt_mistral" / "phase2b_suite.yaml"
+    suite = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
+    assert suite["base_commit"] == BASE_COMMIT
+    opt_rows = runner.load_rows()
+    ref_raw = yaml.safe_load(
+        (runner.REPO_ROOT / "scripts" / "benchmarks" / "reference" / "rows.yaml").read_text(encoding="utf-8")
+    )
+    ref_rows = {r["id"] for r in ref_raw["rows"]}
+
+    run_ids = set()
+    for entry in suite["runs"]:
+        run_ids.add(entry["id"])
+        kind = entry["kind"]
+        if kind in ("opt_mistral_runner", "load_bench"):
+            assert entry["row"] in opt_rows, f"Unknown opt_mistral row: {entry['row']}"
+        elif kind in ("reference_compare", "reference_preview"):
+            assert entry["row"] in ref_rows, f"Unknown reference row: {entry['row']}"
+        elif kind == "reference_compare_completed":
+            for rid in entry["rows"]:
+                assert rid in ref_rows, f"Unknown reference row: {rid}"
+            for art in entry["artifacts"]:
+                assert (runner.REPO_ROOT / art).is_file(), f"Missing artifact: {art}"
+    assert "ep8-fp32-experts-qwen35-35b" in run_ids
+    assert "modularity-qwen3-4b-1gpu" in run_ids
+    assert "headline-ministral3-8b-full-1gpu" in run_ids

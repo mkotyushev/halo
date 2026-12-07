@@ -28,6 +28,32 @@ defaults:
     - {seq: 32768, batch: max}
 
 rows:
+  ministral-3-8b-sft-full-1gpu:
+    category: sft-step-time
+    method: sft
+    status: automated
+    launcher: python
+    nproc: 1
+    script: scripts/training/sft.py
+    config: scripts/benchmarks/opt_mistral/configs/ministral-3-8b-sft-full-1gpu.yaml
+    max_batch_tokens: 65536
+    env:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    model:
+      id: mistralai/Ministral-3-8B-Instruct-2512-BF16
+      revision: fb3313d27dd71163eb24636a1845883489b542f2
+    fp8_model:
+      id: mistralai/Ministral-3-8B-Instruct-2512
+      revision: d2ff65a33fc5f72d77a65a2bc366feefd44ca320
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    notes: >
+      Primary Phase 2B single-GPU full-FT headline sweep for opt-mistral: exercises Mistral3ForConditionalGeneration
+      FLCE, ministral3 Liger spec, hybrid RMSNorm, fused Ministral-3 GQA RoPE, sync-free FLCE/unpadded mask, and
+      fused Triton AdamWBF16 across 1k..32k x {1, max} on 1x B200.
+
   ministral-3-8b-sft-lora-1gpu:
     category: sft-step-time
     method: sft

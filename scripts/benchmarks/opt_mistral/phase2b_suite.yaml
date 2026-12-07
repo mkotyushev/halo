@@ -1,0 +1,81 @@
+# Phase 2B benchmark execution configuration for opt-mistral (base_commit 70cd62be9e925056afac9b8fa005bb72573079f8).
+# Combines single-GPU full-FT Ministral-3-8B headline + 8-GPU NVLink/FP8 weight loading + official compare.py
+# cross-model modularity (Qwen3-4B) and real-model EP8 fp32_experts verification (Qwen3.5-35B-A3B).
+
+schema: 1
+base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
+
+dataset_and_model_rationale: >-
+  Ministral-3-8B (mistralai/Ministral-3-8B-Instruct-2512-BF16) shares the Mistral3ForConditionalGeneration wrapper
+  with Mistral-Small-4-119B while fitting a fast single-GPU <30 min clean-checkout rerun on base_commit via
+  examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml (--use_liger_kernel=true). HuggingFaceH4/ultrachat_200k
+  (train_sft) matches Halo's shipped Ministral-3 SFT recipe and official SFT reference rows (multi-turn [/INST]
+  completions that raw FineWeb text cannot replace); FineWeb-Edu (sample-10BT) is measured separately in the verified
+  3-repeat mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 artifacts.
+
+runs:
+  - id: headline-ministral3-8b-full-1gpu
+    kind: opt_mistral_runner
+    row: ministral-3-8b-sft-full-1gpu
+    platform: modal
+    hardware: "1x B200"
+    repeats: 3
+    probe_head_max: true
+    uncap_head_max: true
+    extra_checks:
+      - "200-step loss-parity sanity check on 1x B200"
+    base_compatible_rerun_example: >-
+      python scripts/training/sft.py examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml
+      --use_liger_kernel=true --max_steps=25 --eval_strategy=no --save_strategy=no --report_to=none
+    covers:
+      - Mistral3ForConditionalGeneration FLCE (1 GiB chunking)
+      - ministral3 Liger spec + hybrid native RMSNorm + fused Ministral-3 GQA RoPE
+      - Sync-free Liger FLCE & unpadded SFT mask
+      - Fused single-pass Triton AdamWBF16 master step
+
+  - id: weight-loading-ministral3-8b-8gpu
+    kind: load_bench
+    row: ministral-3-8b-sft-fsdp8
+    platform: modal
+    hardware: "8x B200"
+    repeats: 3
+    mode: both
+    include_fp8: true
+    verify_parity: true
+    covers:
+      - Async pinned H2D & multi-threaded safetensors read-ahead
+      - Intra-node sharded REPLICATE reads with coalesced NVLink broadcast
+      - Native lazy GPU static-FP8 direct load parity
+
+  - id: modularity-qwen3-4b-1gpu
+    kind: reference_compare
+    row: qwen3-4b-sft-1gpu
+    platform: hf_jobs
+    hardware: "h200x1"
+    repeats: 3
+    points: all
+    covers:
+      - Cross-model modularity (Qwen3 dense full SFT, 100 steps)
+      - Fused Triton AdamWBF16 master step + sync-free FLCE & hybrid RMSNorm
+
+  - id: ep8-fp32-experts-qwen35-35b
+    kind: reference_preview
+    row: qwen3.5-35b-a3b-sft-ep8
+    platform: hf_jobs
+    hardware: "h200x8"
+    repeats: 1
+    points: "4096x1,16384x1"
+    covers:
+      - Real-model EP=8 fp32_experts BF16 weight cache & backward upcast elimination
+      - EP=8 lazy weight loading (pinned H2D + intra-node NVLink broadcast + GPU expert fusion)
+      - Fused Triton MoE router, 1-launch histogram, coalesced EP grad hooks & _foreach_mul_
+
+  - id: cpu-dataprep-and-tokenization
+    kind: reference_compare_completed
+    rows:
+      - mistral-small-4-data-processing-cpu16
+      - mistral-small-4-tokenization-cpu16
+    status: completed
+    artifacts:
+      - competition/artifacts/mistral-small-4-data-processing-cpu16/result.json
+      - competition/artifacts/mistral-small-4-tokenization-cpu16/result.json
