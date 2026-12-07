@@ -11,9 +11,22 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+import triton.language as tl
+from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
+from liger_kernel.ops.fused_linear_cross_entropy import (
+    _ADDMM_SUPPORTS_OUT_DTYPE,
+    MAX_FUSED_SIZE,
+    _can_use_mm_out,
+)
+from liger_kernel.ops.utils import amp_custom_bwd, amp_custom_fwd, is_hip
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
-from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
+from liger_kernel.transformers.model.loss_utils import (
+    CrossEntropyOutput,
+    LigerForCausalLMLoss,
+    unpack_cross_entropy_result,
+)
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
@@ -157,6 +170,348 @@ def _flce_chunk_mem_const(hidden_states: torch.Tensor, vocab_size: int) -> int:
     return max(1, vocab_size // (desired_chunks * hidden_size))
 
 
+@triton.jit(do_not_specialize=["n_rows", "x_stride", "n_cols"])
+def _scale_rows_if_needed_kernel(
+    x_ptr,
+    x_stride,
+    scale_ptr,
+    n_rows,
+    n_cols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    scale = tl.load(scale_ptr).to(tl.float32)
+    if scale == 1.0:
+        return
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    row_ptr = x_ptr + row * x_stride
+    out_dtype = x_ptr.dtype.element_ty
+    for col in range(0, n_cols, BLOCK_SIZE):
+        offs = col + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_cols
+        vals = tl.load(row_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(row_ptr + offs, (vals * scale).to(out_dtype), mask=mask)
+
+
+def _scale_grad_in_place(grad: torch.Tensor | None, scale: torch.Tensor) -> torch.Tensor | None:
+    """Multiply a detached gradient buffer in place on GPU without host-syncing to check ``scale == 1.0``."""
+    if grad is None or grad.numel() == 0:
+        return grad
+    if grad.ndim == 1:
+        grad.mul_(scale.to(grad.dtype))
+        return grad
+    if grad.stride(-1) != 1:
+        grad = grad.contiguous()
+    n_rows, n_cols = grad.shape
+    block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(n_cols, 1)))
+    num_warps = (16 if is_hip() else 32) if block_size >= 4096 else 8
+    _scale_rows_if_needed_kernel[(n_rows,)](
+        grad,
+        grad.stride(-2),
+        scale,
+        n_rows,
+        n_cols,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return grad
+
+
+class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
+    """Chunked Liger FLCE with zero host syncs: runs ``liger_cross_entropy_kernel`` in ``reduction='sum'`` so neither
+    forward (``target_mask.sum().item()``) nor backward (``torch.equal(grad_output, 1.0)``) drains the CUDA stream."""
+
+    @staticmethod
+    @amp_custom_fwd
+    def forward(
+        ctx,
+        _input: torch.Tensor,
+        weight: torch.Tensor,
+        target: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        ignore_index: int = LABEL_IGNORE_INDEX,
+        reduction: str = "sum",
+        softcap: float | None = None,
+        accum_dtype: torch.dtype | None = None,
+        return_token_accuracy: bool = False,
+        return_predicted_tokens: bool = False,
+        chunk_mem_const: int = 1,
+    ):
+        device = _input.device
+        bt, hidden_size = _input.shape
+        vocab_size = weight.shape[0]
+        input_requires_grad = _input.requires_grad
+        weight_needs_grad = weight.requires_grad
+        bias_needs_grad = bias is not None and bias.requires_grad
+        needs_grad = input_requires_grad or weight_needs_grad or bias_needs_grad
+
+        if bt == 0:
+            zero = torch.zeros((), dtype=torch.float32, device=device)
+            token_accuracy = zero.clone() if return_token_accuracy else None
+            predicted_tokens = torch.empty((0,), dtype=torch.int64, device=device) if return_predicted_tokens else None
+            grad_input = torch.zeros_like(_input) if input_requires_grad else None
+            grad_weight = torch.zeros_like(weight) if weight_needs_grad else None
+            grad_bias = torch.zeros_like(bias) if bias_needs_grad else None
+            ctx.save_for_backward(grad_input, grad_weight, grad_bias, None)
+            ctx.reduction = reduction
+            return zero, token_accuracy, predicted_tokens
+
+        inc_factor = triton.cdiv(vocab_size, chunk_mem_const * hidden_size)
+        chunk_size = min(triton.next_power_of_2(triton.cdiv(bt, inc_factor)), bt)
+        num_chunks = triton.cdiv(bt, chunk_size)
+
+        grad_input = torch.zeros_like(_input) if input_requires_grad else None
+        weight_accum_dtype = accum_dtype or (
+            torch.float32 if weight.dtype == torch.float16 and reduction == "mean" else weight.dtype
+        )
+        grad_weight = torch.zeros_like(weight, dtype=weight_accum_dtype, device=device) if weight_needs_grad else None
+        bias_accum_dtype = (
+            accum_dtype or (torch.float32 if bias.dtype == torch.float16 and reduction == "mean" else bias.dtype)
+            if bias_needs_grad
+            else None
+        )
+        grad_bias = torch.zeros_like(bias, dtype=bias_accum_dtype, device=device) if bias_needs_grad else None
+
+        loss_1d = torch.zeros(bt, dtype=torch.float32, device=device)
+        token_accuracy_1d = torch.zeros(bt, dtype=torch.float32, device=device) if return_token_accuracy else None
+        predicted_tokens_1d = (
+            torch.full((bt,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+        )
+
+        need_count = reduction == "mean" or return_token_accuracy
+        n_valid = (target != ignore_index).sum() if need_count else None
+
+        use_mm_out = _can_use_mm_out(_input, weight)
+        logits_storage = (
+            torch.empty((chunk_size, vocab_size), dtype=_input.dtype, device=device)
+            if use_mm_out and (bias is None or bias.dtype == _input.dtype)
+            else None
+        )
+        block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
+        ce_warps = 16 if is_hip() else 32
+        cc_major = torch.cuda.get_device_capability(device)[0]
+
+        for chunk_id in range(num_chunks):
+            start_idx = chunk_id * chunk_size
+            end_idx = min((chunk_id + 1) * chunk_size, bt)
+            input_chunk = _input[start_idx:end_idx]
+            if input_chunk.stride(-1) != 1:
+                input_chunk = input_chunk.contiguous()
+
+            if logits_storage is not None:
+                logits_chunk = logits_storage[: end_idx - start_idx]
+                torch.mm(input_chunk, weight.t(), out=logits_chunk)
+                if bias is not None:
+                    logits_chunk.add_(bias)
+            else:
+                logits_chunk = input_chunk @ weight.t()
+                if bias is not None:
+                    logits_chunk = logits_chunk + bias
+            logits_chunk = logits_chunk.contiguous()
+
+            target_chunk = target[start_idx:end_idx].contiguous()
+            loss_slice = loss_1d[start_idx:end_idx]
+            acc_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
+            pred_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
+
+            liger_cross_entropy_kernel[(end_idx - start_idx,)](
+                X_ptr=logits_chunk,
+                X_stride=logits_chunk.stride(-2),
+                Y_ptr=target_chunk,
+                Y_stride=target_chunk.stride(-1),
+                weight_ptr=None,
+                loss_ptr=loss_slice,
+                z_loss_ptr=None,
+                loss_stride=loss_slice.stride(-1),
+                token_accuracy_ptr=acc_slice,
+                token_accuracy_stride=acc_slice.stride(-1) if return_token_accuracy else 0,
+                predicted_tokens_ptr=pred_slice,
+                predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
+                n_cols=vocab_size,
+                n_non_ignore=1,
+                sum_non_ignore_weight=1.0,
+                weight_sum=0.0,
+                ignore_index=ignore_index,
+                lse_square_scale=0.0,
+                label_smoothing=0.0,
+                reduction="sum",
+                softcap=softcap,
+                RETURN_Z_LOSS=False,
+                RETURN_TOKEN_ACCURACY=return_token_accuracy,
+                RETURN_PREDICTED_TOKENS=return_predicted_tokens,
+                HAS_WEIGHT=False,
+                HAS_SOFTCAPPING=softcap is not None,
+                HAS_GRADIENTS=needs_grad,
+                BLOCK_SIZE=block_size,
+                num_warps=ce_warps,
+            )
+            grad_logits_chunk = logits_chunk
+            del logits_chunk
+
+            if grad_input is not None:
+                if use_mm_out and grad_logits_chunk.dtype == grad_input.dtype:
+                    torch.mm(grad_logits_chunk, weight, out=grad_input[start_idx:end_idx])
+                else:
+                    grad_input[start_idx:end_idx] = grad_logits_chunk @ weight
+
+            if grad_weight is not None:
+                grad_logits_t = grad_logits_chunk.t()
+                if (
+                    _ADDMM_SUPPORTS_OUT_DTYPE
+                    and cc_major >= 8
+                    and grad_weight.dtype == torch.float32
+                    and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
+                ):
+                    aligned = (
+                        input_chunk
+                        if input_chunk.dtype == grad_logits_t.dtype
+                        else input_chunk.to(grad_logits_t.dtype)
+                    )
+                    torch.addmm(grad_weight, grad_logits_t, aligned, out_dtype=torch.float32, out=grad_weight)
+                    del aligned
+                elif (
+                    cc_major >= 8
+                    and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
+                    and grad_weight.dtype == grad_logits_t.dtype
+                ):
+                    aligned = (
+                        input_chunk
+                        if input_chunk.dtype == grad_logits_t.dtype
+                        else input_chunk.to(grad_logits_t.dtype)
+                    )
+                    torch.addmm(grad_weight, grad_logits_t, aligned, out=grad_weight)
+                    del aligned
+                else:
+                    grad_weight += torch.mm(grad_logits_t, input_chunk).float()
+                del grad_logits_t
+
+            if grad_bias is not None:
+                torch.add(grad_bias, grad_logits_chunk.sum(dim=0), out=grad_bias)
+
+            del grad_logits_chunk, input_chunk, target_chunk
+
+        del logits_storage
+
+        loss_sum = torch.sum(loss_1d)
+        if reduction == "mean":
+            denom = n_valid.to(torch.float32).clamp(min=1.0)
+            loss = torch.where(n_valid > 0, loss_sum / denom, torch.zeros((), dtype=torch.float32, device=device))
+        else:
+            loss = loss_sum
+
+        if return_token_accuracy:
+            denom = n_valid.to(torch.float32).clamp(min=1.0)
+            token_accuracy = torch.where(
+                n_valid > 0,
+                torch.sum(token_accuracy_1d) / denom,
+                torch.zeros((), dtype=torch.float32, device=device),
+            )
+        else:
+            token_accuracy = None
+
+        if grad_weight is not None and grad_weight.dtype != weight.dtype:
+            grad_weight = grad_weight.to(weight.dtype)
+        if grad_bias is not None and grad_bias.dtype != bias.dtype:
+            grad_bias = grad_bias.to(bias.dtype)
+
+        ctx.save_for_backward(
+            grad_input.detach() if grad_input is not None else None,
+            grad_weight.detach() if grad_weight is not None else None,
+            grad_bias.detach() if grad_bias is not None else None,
+            n_valid if reduction == "mean" else None,
+        )
+        ctx.reduction = reduction
+        return loss, token_accuracy, predicted_tokens_1d
+
+    @staticmethod
+    @amp_custom_bwd
+    def backward(ctx, grad_output, grad_acc, grad_pred):
+        del grad_acc, grad_pred
+        if grad_output is None:
+            return None, None, None, None, None, None, None, None, None, None, None
+        grad_input, grad_weight, grad_bias, n_valid = ctx.saved_tensors
+        scale = grad_output.to(torch.float32)
+        if ctx.reduction == "mean":
+            if n_valid is not None:
+                denom = n_valid.to(torch.float32).clamp(min=1.0)
+                scale = torch.where(
+                    n_valid > 0, scale / denom, torch.zeros((), dtype=torch.float32, device=scale.device)
+                )
+            else:
+                scale = torch.zeros((), dtype=torch.float32, device=scale.device)
+        scale = scale.contiguous()
+        grad_input = _scale_grad_in_place(grad_input, scale)
+        grad_weight = _scale_grad_in_place(grad_weight, scale)
+        grad_bias = _scale_grad_in_place(grad_bias, scale)
+        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None
+
+
+def _can_use_sync_free_flce(hidden_states: torch.Tensor, weight: torch.Tensor, kwargs: dict) -> bool:
+    if not hidden_states.is_cuda or not weight.is_cuda:
+        return False
+    if kwargs.get("ce_weight") is not None or kwargs.get("use_token_scaling", False):
+        return False
+    if kwargs.get("return_z_loss", False) or kwargs.get("ce_impl") is not None or kwargs.get("ce_mode") is not None:
+        return False
+    if kwargs.get("label_smoothing", 0.0) != 0.0 or kwargs.get("lse_square_scale", 0.0) != 0.0:
+        return False
+    return kwargs.get("reduction", "sum") in ("sum", "mean")
+
+
+def _sync_free_causal_lm_loss(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    hidden_size: int,
+    kwargs: dict,
+):
+    """Sync-free drop-in for ``LigerForCausalLMLoss`` over standard causal-LM SFT kwargs; unusual options delegate to
+    upstream ``LigerForCausalLMLoss``."""
+    if not _can_use_sync_free_flce(hidden_states, lm_head_weight, kwargs):
+        return LigerForCausalLMLoss(
+            hidden_states=hidden_states,
+            lm_head_weight=lm_head_weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            hidden_size=hidden_size,
+            **kwargs,
+        )
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    num_items_in_batch = kwargs.get("num_items_in_batch")
+    softcap = kwargs.get("final_logit_softcapping")
+    accum_dtype = kwargs.get("accum_dtype")
+    return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
+    return_predicted_tokens = bool(kwargs.get("return_predicted_tokens", False))
+    chunk_mem_const = int(kwargs.get("chunk_mem_const", 1))
+
+    if shift_labels is None:
+        padded = F.pad(labels, (0, 1), value=ignore_index)
+        shift_labels = padded[..., 1:].contiguous()
+    flat_hidden = hidden_states.reshape(-1, hidden_size)
+    flat_targets = shift_labels.reshape(-1).to(flat_hidden.device)
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+    loss, token_accuracy, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
+        flat_hidden,
+        lm_head_weight,
+        flat_targets,
+        None,
+        ignore_index,
+        reduction,
+        softcap,
+        accum_dtype,
+        return_token_accuracy,
+        return_predicted_tokens,
+        chunk_mem_const,
+    )
+    if reduction == "sum":
+        loss = loss / num_items_in_batch
+    if return_token_accuracy or return_predicted_tokens:
+        return CrossEntropyOutput(loss=loss, token_accuracy=token_accuracy, predicted_tokens=predicted_tokens)
+    return loss
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -176,14 +531,13 @@ def _fused_causal_lm_loss(
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     vocab_size, hidden_size = model.lm_head.weight.shape
     loss_kwargs = {"chunk_mem_const": _flce_chunk_mem_const(fused_hidden_states, vocab_size), **kwargs}
-    result = LigerForCausalLMLoss(
-        hidden_states=fused_hidden_states,
-        lm_head_weight=model.lm_head.weight,
-        labels=labels,
-        shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=hidden_size,
-        **loss_kwargs,
+    result = _sync_free_causal_lm_loss(
+        fused_hidden_states,
+        model.lm_head.weight,
+        labels,
+        shift_labels,
+        hidden_size,
+        loss_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
@@ -367,6 +721,22 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    chunk_mem_const = _flce_chunk_mem_const(fused_hidden, weight.shape[0])
+    if fused_hidden.is_cuda and weight.is_cuda:
+        loss, _, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
+            fused_hidden,
+            weight,
+            targets,
+            bias,
+            LABEL_IGNORE_INDEX,
+            "sum",
+            transform.softcap,
+            torch.float32,
+            False,
+            True,
+            chunk_mem_const,
+        )
+        return loss, predicted_tokens
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -377,7 +747,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
-        chunk_mem_const=_flce_chunk_mem_const(fused_hidden, weight.shape[0]),
+        chunk_mem_const=chunk_mem_const,
     )
     return result.loss, result.predicted_tokens
 
@@ -465,14 +835,17 @@ def warm_flce_head(model: nn.Module) -> None:
             w = weight.detach() if weight.dtype == dtype else weight.detach().to(dtype)
             hidden = torch.zeros((1, 4, hidden_size), device=weight.device, dtype=dtype, requires_grad=True)
             labels = torch.zeros((1, 4), device=weight.device, dtype=torch.long)
-            result = LigerForCausalLMLoss(
-                hidden_states=hidden,
-                lm_head_weight=w,
-                labels=labels,
-                hidden_size=hidden_size,
-                num_items_in_batch=3,
-                return_token_accuracy=True,
-                chunk_mem_const=_flce_chunk_mem_const(hidden, vocab_size),
+            result = _sync_free_causal_lm_loss(
+                hidden,
+                w,
+                labels,
+                None,
+                hidden_size,
+                {
+                    "num_items_in_batch": 3,
+                    "return_token_accuracy": True,
+                    "chunk_mem_const": _flce_chunk_mem_const(hidden, vocab_size),
+                },
             )
             loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
             del token_accuracy

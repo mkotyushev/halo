@@ -12,9 +12,11 @@ from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.padded import UNPADDED_ATTENTION_MASK_KEY, UnpaddedMaskCollator
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
@@ -147,6 +149,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
 
+        if (
+            type(self) is DistributedSFTTrainer
+            and self._pp_runner is None
+            and not self.parallelism_config.is_cp_mode
+            and self.data_collator is not None
+            and not isinstance(self.data_collator, UnpaddedMaskCollator)
+        ):
+            self.data_collator = UnpaddedMaskCollator(self.data_collator)
+
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -154,6 +165,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         TRL gathers and reads them per micro-batch."""
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
+        unpadded_mask = bool(inputs.pop(UNPADDED_ATTENTION_MASK_KEY, False))
         inputs["use_cache"] = False
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
@@ -161,20 +173,38 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._pad_to_cp_multiple(inputs)
         # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
+        metrics_inputs = inputs
         if cp_shard is not None:
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            forward_inputs = inputs
+            if (
+                unpadded_mask
+                and inputs.get("attention_mask") is not None
+                and TREE_ATTENTION_KEY not in inputs
+                and "pixel_values" not in inputs
+                and "inputs_embeds" not in inputs
+                and "token_type_ids" not in inputs
+                and not has_prefix_lm_attention(getattr(base_transformers_model(model), "config", None))
+            ):
+                forward_inputs = {key: value for key, value in inputs.items() if key != "attention_mask"}
+                metrics_inputs = forward_inputs
+            tree_plan = forward_inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    self, model, forward_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            metrics_inputs,
+            labels,
+            cp_shard,
+            training=training,
         )
         return (loss, outputs) if return_outputs else loss
 

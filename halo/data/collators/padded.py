@@ -1,7 +1,7 @@
 """Padded LM collators: completion-only masking, TRL's SFT collator with the one-document varlen set, and the CP
 route's label-preserving padder."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from typing import Any
 
 import torch
@@ -12,6 +12,41 @@ from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_s
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.segment_markers import single_row_varlen_kwargs
+
+# Non-tensor CPU-side marker set when a batch's 2D ``attention_mask`` contains zero padding tokens.
+UNPADDED_ATTENTION_MASK_KEY = "_halo_unpadded_attention_mask"
+
+
+class UnpaddedMaskCollator:
+    """Tags a collated CPU batch with :data:`UNPADDED_ATTENTION_MASK_KEY` when its 2D ``attention_mask`` holds no
+    padding, letting the trainer omit the all-ones mask before the model forward without a device ``.all()`` sync while
+    keeping ``attention_mask`` in the batch for recording and token accounting."""
+
+    def __init__(self, inner: Callable[[list[Any]], dict[str, Any]]):
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+    def __call__(self, examples: list[Any]) -> dict[str, Any]:
+        batch = self.inner(examples)
+        if isinstance(batch, MutableMapping):
+            mask = batch.get("attention_mask")
+            ids = batch.get("input_ids")
+            if (
+                isinstance(mask, torch.Tensor)
+                and isinstance(ids, torch.Tensor)
+                and mask.device.type == "cpu"
+                and mask.ndim == 2
+                and mask.shape == ids.shape
+                and not mask.is_floating_point()
+                and bool((mask == 1).all())
+            ):
+                batch[UNPADDED_ATTENTION_MASK_KEY] = True
+        return batch
 
 
 class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
