@@ -25,6 +25,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 def spatial_image_key(image: Any) -> str:
     """Deterministic 16-hex digest of a PIL image's dimensions, mode and sampled pixels."""
+    image = getattr(image, "pixels", image)
     if not (hasattr(image, "size") and hasattr(image, "getpixel")):
         return ""
     w, h = image.size

@@ -22,6 +22,8 @@ from halo.data.turn_markers import reject_missing_response_marker
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    ConversationImage,
+    encode_conversation_images,
     extract_conversation_images,
     render_vlm_training_text,
     vlm_row_template_kwargs,
@@ -85,27 +87,13 @@ def normalize_vlm_conversation(conversation: list[dict[str, Any]], images: Any =
     return messages
 
 
-def raw_image_map_view(split: datasets.Dataset, images_field: str | None) -> datasets.Dataset:
-    """Disable PIL decoding on an encoded Image column during map so Arrow bytes pass through lossless."""
-    if not images_field or images_field not in split.features:
-        return split
-    feat = split.features[images_field]
-    if isinstance(feat, datasets.Image):
-        return split.cast_column(images_field, datasets.Image(decode=False))
-    inner = getattr(feat, "feature", None)
-    if isinstance(inner, datasets.Image):
-        return split.cast_column(images_field, type(feat)(datasets.Image(decode=False)))
-    return split
-
-
 def build_vlm_history(
     raw_conversation: Any,
     images: Any = None,
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-    preserve_encoded_images: bool = False,
-) -> tuple[list[dict[str, Any]], list[Any]]:
+) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
     """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
     non-JSON string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
@@ -118,7 +106,6 @@ def build_vlm_history(
         normalize_vlm_conversation(conversation, images),
         system_prompt=system_prompt,
         model_supports_system_role=model_supports_system_role,
-        preserve_encoded_images=preserve_encoded_images,
     )
 
 
@@ -129,11 +116,9 @@ def build_vlm_row_processor(
     tools_field: str | None = None,
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
-    *,
-    preserve_encoded_images: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted, the conversation reshaped into history. No tokenizer: the render runs later in
-    ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
+    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history. No
+    tokenizer: the render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         history, images = build_vlm_history(
@@ -141,7 +126,6 @@ def build_vlm_row_processor(
             row.get(images_field) if images_field else None,
             system_prompt=system_prompt,
             model_supports_system_role=model_supports_system_role,
-            preserve_encoded_images=preserve_encoded_images,
         )
 
         # JSON keeps the column str|None; native list-of-dicts risks Arrow schema drift across rows.
@@ -152,7 +136,7 @@ def build_vlm_row_processor(
 
         return {
             "history": history,
-            "images": images,
+            "images": encode_conversation_images(images),
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -161,8 +145,8 @@ def build_vlm_row_processor(
 
 
 def vlm_map_features() -> datasets.Features:
-    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (text-only ``content`` infers
-    ``List(struct)``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
+    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
+    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
     multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
     (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
     return datasets.Features(
@@ -254,7 +238,7 @@ def prepare_vlm_dataset(
         "images_field": args.images_field
         or next((column for column in VLM_RAW_IMAGE_COLUMNS if column in ds["train"].column_names), None),
     }
-    process_row = build_vlm_row_processor(**cache_key_extras, preserve_encoded_images=True)
+    process_row = build_vlm_row_processor(**cache_key_extras)
     mapped = {}
     for name, split in ds.items():
         # Sorted: the list feeds the cache key, and set order is hash-randomized per process.
@@ -262,13 +246,14 @@ def prepare_vlm_dataset(
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.
         passed = {column: split.features[column] for column in split.column_names if column not in dropped}
         mapped[name] = coordinated_map(
-            datasets.DatasetDict({name: raw_image_map_view(split, cache_key_extras["images_field"])}),
+            datasets.DatasetDict({name: split}),
             process_row,
             num_proc=num_proc,
             remove_columns=dropped,
             desc=desc,
             cache_key_extras=cache_key_extras,
             features=datasets.Features({**passed, **vlm_map_features()}),
+            decode_images=False,
         )[name]
     return _filter_vlm_over_length(
         datasets.DatasetDict(mapped), processor, tokenizer, max_length, num_proc, measured_history, eos_token_ids

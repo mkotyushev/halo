@@ -557,7 +557,7 @@ def main(argv: list[str] | None = None) -> None:
         history, imgs = build_vlm_history(row["messages"], row.get("images"), model_supports_system_role=True)
         if not imgs:
             continue
-        img = decode_pil_image(imgs[0])
+        img = decode_pil_image(getattr(imgs[0], "pixels", imgs[0]))
         if max(img.size) > args.max_image_side:
             scale = args.max_image_side / float(max(img.size))
             img = img.resize(

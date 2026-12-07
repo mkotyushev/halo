@@ -344,7 +344,7 @@ def test_halo_vlm_dataset_schema_supports_mixed_image_and_text_rows():
 
     # Verify both image and text-only rows pass directly through Halo's VLM history builder.
     conv_img, imgs_0 = build_vlm_history(ds[0]["messages"], ds[0]["images"])
-    assert len(imgs_0) == 1 and imgs_0[0].size == (64, 64)
+    assert len(imgs_0) == 1 and getattr(imgs_0[0], "pixels", imgs_0[0]).size == (64, 64)
     assert conv_img[0]["role"] == "system"
 
     conv_txt, imgs_1 = build_vlm_history(ds[1]["messages"], ds[1]["images"])

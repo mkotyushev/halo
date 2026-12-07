@@ -17,7 +17,6 @@ from halo.data.collators.self_distill import spatial_image_key, spatial_row_key
 from halo.data.pipeline.vlm_rows import (
     build_vlm_history,
     build_vlm_row_processor,
-    raw_image_map_view,
     vlm_map_features,
 )
 from scripts.before_training.build_vision_dataset import (
@@ -275,7 +274,7 @@ def test_disk_backed_jpeg_dataset_roundtrip_and_unveil_presence_override(tmp_pat
     reloaded_pq = load_dataset("parquet", data_files=str(pq_path), split="train")
     assert len(reloaded_pq) == 4 and reloaded_pq[0]["images"][0].size == (320, 240)
 
-    # Verify raw_image_map_view + preserve_encoded_images keeps JPEG bytes lossless across VLM map so spatial keys match.
+    # Verify upstream source-file image encoding keeps JPEG bytes lossless across VLM map so spatial keys match.
     noisy_img = Image.effect_noise((224, 224), 45.0).convert("RGB")
     jpeg_rows = [
         make_halo_row(
@@ -301,10 +300,9 @@ def test_disk_backed_jpeg_dataset_roundtrip_and_unveil_presence_override(tmp_pat
         conversation_field="messages",
         model_supports_system_role=True,
         images_field="images",
-        preserve_encoded_images=True,
     )
     dropped = sorted(set(jpeg_ds.column_names) - {"task_type"})
-    mapped_jpeg = raw_image_map_view(jpeg_ds, "images").map(
+    mapped_jpeg = jpeg_ds.map(
         pfn,
         remove_columns=dropped,
         features=Features({"task_type": jpeg_ds.features["task_type"], **vlm_map_features()}),

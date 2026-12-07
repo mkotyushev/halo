@@ -24,7 +24,6 @@ from halo.data.collators.self_distill import spatial_image_key, spatial_row_key
 from halo.data.pipeline.vlm_rows import (
     build_vlm_history,
     build_vlm_row_processor,
-    raw_image_map_view,
     vlm_map_features,
 )
 from halo.log import configure_cli_logging
@@ -306,11 +305,10 @@ def _verify_collator_key_roundtrip(
         system_prompt=None,
         model_supports_system_role=True,
         images_field=images_field,
-        preserve_encoded_images=True,
     )
     dropped = sorted(set(sub.column_names) - {task_type_field})
     passed = {task_type_field: sub.features[task_type_field]} if task_type_field in sub.column_names else {}
-    mapped = raw_image_map_view(sub, images_field).map(
+    mapped = sub.map(
         processor_fn,
         remove_columns=dropped,
         features=Features({**passed, **vlm_map_features()}),
@@ -1081,7 +1079,7 @@ def main(argv: list[str] | None = None) -> None:
                 row[args.conversation_field], row.get(args.images_field), model_supports_system_role=True
             )
             row_key = spatial_row_key(history, imgs)
-            img = imgs[0] if imgs else None
+            img = getattr(imgs[0], "pixels", imgs[0]) if imgs else None
             img_key = spatial_image_key(img) if img is not None else ""
             user_prompt = _extract_user_prompt(history)
             answer_str = str(row.get("answer") or "")
