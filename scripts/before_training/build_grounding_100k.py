@@ -1193,9 +1193,10 @@ def main(argv: list[str] | None = None) -> int:
     # Summary audit (lightweight without re-decoding every image — every image already passed _image_is_clean).
     task_counts = dict(Counter(train_ds["task_type"]) + Counter(test_ds["task_type"]))
     source_counts = dict(Counter(train_ds["source"]) + Counter(test_ds["source"]))
+    train_meta = train_ds.remove_columns(["images"])
     sample_audit_rows = [
-        {"task_type": train_ds[i]["task_type"], "answer": train_ds[i]["answer"], "messages": train_ds[i]["messages"]}
-        for i in range(0, len(train_ds), max(1, len(train_ds) // 2000))
+        train_meta[i]
+        for i in range(0, len(train_meta), max(1, len(train_meta) // 2000))
     ]
     fmt_audit = _compute_format_and_count_audit(sample_audit_rows)
 
