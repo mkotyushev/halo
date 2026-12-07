@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""Build `grounding_100k_v1`: a leak-free, model-agnostic ~100k open spatial grounding + retention dataset.
+"""Build `grounding_100k_v1`: a 100% pure-open, model-agnostic ~100k spatial grounding + retention dataset.
 
-Pure CPU, zero third-party teacher synthesis, crash-safe per-stage Arrow caching (`--resume`), and
-double-locked eval deduplication (`SHA-256 + pHash <= 6` against `eval_dedup_index_with_rf_odv2_local_v1.json`
-PLUS explicit `RefCOCO/+/g` val/test `image_id` blocklisting).
+Pure CPU, ZERO third-party teacher synthesis, ZERO model-specific self-replay, crash-safe per-stage Arrow
+caching (`--resume`), and double-locked eval deduplication (`SHA-256 + 64-bit dHash/pHash <= 6` against
+`eval_dedup_index_with_rf_odv2_local_v1.json` PLUS explicit `RefCOCO/+/g` val/test `image_id` blocklisting).
 
-Stages (target ~100,000 total rows across 5 open sources):
-  1. `scale20k`   (~20k): Reuse audited `scale_20k_v3` rows (OpenImages dense/rot/crop, PixMo count, Docmatix/FineVision OCR, retention replay).
-  2. `coco_ref`   (~38k): Single streaming pass over `detection-datasets/coco` (`train` split ONLY) joined with
-                          `jxu124/refcoco` + `jxu124/refcocoplus` + `jxu124/refcocog` (`train` split ONLY; all val/test
-                          `image_id`s hard-blocked) -> referring grounding, multi-class & single-class detection,
-                          dense crops, hard abstention, and uniform 0..10 counting.
-  3. `openimages` (~22k): Streaming `vikhyatk/openimages-bbox` (`train`, 600 open-vocab categories) -> multi-class
-                          dense detection (incl. high-res 896-1344px, dense crops, 90/270-deg rotated scenes),
-                          single-class detection, and hard abstention (deduped against eval + stage 1).
-  4. `doclaynet`  (~10k): Streaming `docling-project/DocLayNet-v1.2` (`train`) -> multi-class & single-class
-                          document/diagram/table/formula/picture layout bounding-box detection + abstention.
-  5. `finevision` (~10k): Streaming `HuggingFaceM4/FineVision` (`groundui` UI bboxes converted to [x1,y1,x2,y2],
-                          `spatialsense` 2D/3D spatial VQA, `CoSyn_400k_{chart,diagram,table}` + `olmOCR-mix-0225-documents`,
-                          and `aokvqa` + `scienceqa` retention anchors).
+Stages (target ~100,000 total rows across 5 strictly public HuggingFace open sources):
+  1. `coco_ref`   (~40k): Single streaming pass over `detection-datasets/coco` (`train` split ONLY) joined with
+                          `jxu124/refcoco` + `jxu124/refcocoplus` + `jxu124/refcocog` (`train` split ONLY; all 6,549
+                          val/test `image_id`s hard-blocked) -> referring grounding (20k), multi-class (9k) &
+                          single-class (5k) detection, dense crops (2k), hard abstention (2k), uniform 0..10 counting (2k).
+  2. `openimages` (~28k): Streaming `vikhyatk/openimages-bbox` (`train`, 600 open-vocab categories) -> multi-class
+                          dense detection (16k, incl. high-res 896-1344px & dense crops), single-class detection (5k),
+                          rotated dense scenes +/-15..35/90/270 deg (4k), and hard abstention (3k).
+  3. `doclaynet`  (~12k): Streaming `docling-project/DocLayNet-v1.2` (`train`) -> multi-class (7k) & single-class (3.5k)
+                          document/diagram/table/formula/picture layout bounding-box detection + abstention (1.5k).
+  4. `finevision` (~15k): Streaming `HuggingFaceM4/FineVision` (`groundui` UI bboxes [x1,y1,x2,y2] 5k, `spatialsense`
+                          2D/3D spatial VQA 2.5k, `tallyqa` uniform 0..10 bare counting 2k, `CoSyn_400k_{chart,diagram,table}`
+                          + `olmOCR-mix-0225-documents` 3.5k, and `aokvqa` + `scienceqa` retention anchors 2k).
+  5. `open_text`  (~5k):  Streaming `HuggingFaceH4/ultrachat_200k` (`train_sft`) -> pure-open model-agnostic text
+                          instruction & reasoning retention anchor (0 images; protects MMLU-Pro & IFEval on any family).
 """
 
 from __future__ import annotations
@@ -898,10 +899,11 @@ def run_stage_finevision(
     seen_shas: set[str],
     stage_dir: Path,
     tmp_cache: Path,
-    target_groundui: int = 4000,
-    target_spatialsense: int = 2000,
-    target_ocr_chart: int = 2500,
-    target_vqa_ret: int = 1500,
+    target_groundui: int = 5000,
+    target_spatialsense: int = 2500,
+    target_tallyqa: int = 2000,
+    target_ocr_chart: int = 3500,
+    target_vqa_ret: int = 2000,
     seed: int = 42,
 ) -> set[str]:
     if _stage_is_complete(stage_dir):
@@ -913,7 +915,7 @@ def run_stage_finevision(
     audit: Counter = Counter()
     counts = Counter()
 
-    # 5a. GroundUI -> canonical [x1, y1, x2, y2] in 0..1000
+    # 4a. GroundUI -> canonical [x1, y1, x2, y2] in 0..1000
     if target_groundui > 0:
         try:
             ds_ui = load_dataset("HuggingFaceM4/FineVision", "groundui", split="train", streaming=True)
@@ -942,7 +944,7 @@ def run_stage_finevision(
         except Exception as exc:
             logger.warning("FineVision groundui failed: %s", exc)
 
-    # 5b. SpatialSense (2D/3D spatial relations)
+    # 4b. SpatialSense (2D/3D spatial relations)
     if target_spatialsense > 0:
         try:
             ds_sp = load_dataset("HuggingFaceM4/FineVision", "spatialsense", split="train", streaming=True)
@@ -980,7 +982,59 @@ def run_stage_finevision(
         except Exception as exc:
             logger.warning("FineVision spatialsense failed: %s", exc)
 
-    # 5c. OCR / Chart / Diagram / Table retention
+    # 4c. TallyQA uniform 0..10 bare-integer counting (matches CountBench prompt & prevents count-prior drift)
+    if target_tallyqa > 0:
+        try:
+            ds_tq = load_dataset("HuggingFaceM4/FineVision", "tallyqa", split="train", streaming=True)
+            per_bucket = max(1, target_tallyqa // 11)
+            tq_buckets: Counter = Counter()
+            for raw_row in ds_tq:
+                if counts["tallyqa"] >= target_tallyqa:
+                    break
+                imgs = raw_row.get("images") or []
+                texts = raw_row.get("texts") or []
+                if not imgs or not texts:
+                    continue
+                raw_img = decode_row_image(imgs[0])
+                clean, sha = _image_is_clean(raw_img, eval_index, phash_threshold, audit)
+                if not clean:
+                    continue
+                chosen_qa: tuple[str, int] | None = None
+                for turn in texts:
+                    if not isinstance(turn, dict):
+                        continue
+                    q = str(turn.get("user") or "").replace("<image>", "").replace("Give a very brief answer.", "").strip()
+                    a = str(turn.get("assistant") or "").strip().rstrip(".")
+                    if q and re.fullmatch(r"\d+", a):
+                        val = int(a)
+                        if 0 <= val <= 10 and tq_buckets[val] < per_bucket + 25:
+                            chosen_qa = (q, val)
+                            break
+                if chosen_qa is None:
+                    continue
+                q_str, val = chosen_qa
+                seen_shas.add(sha)
+                img_enc = encode_image_jpeg_bytes(resize_rgb_image(raw_img, 896), quality=92)
+                rows.append(
+                    make_halo_row(
+                        system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+                        user_text=f"{q_str} Respond with ONLY the integer count.",
+                        assistant_text=str(val),
+                        images=[img_enc],
+                        answer=str(val),
+                        solution="",
+                        confidence=1.0,
+                        source="finevision_tallyqa_bare",
+                        task_type="counting",
+                    )
+                )
+                gkeys.append(f"fv_tq:{sha}")
+                tq_buckets[val] += 1
+                counts["tallyqa"] += 1
+        except Exception as exc:
+            logger.warning("FineVision tallyqa failed: %s", exc)
+
+    # 4d. OCR / Chart / Diagram / Table retention
     ocr_subsets = (
         "CoSyn_400k_chart",
         "CoSyn_400k_diagram",
@@ -1027,7 +1081,7 @@ def run_stage_finevision(
         except Exception as exc:
             logger.warning("FineVision %s failed: %s", sub, exc)
 
-    # 5d. General VQA / STEM reasoning retention (aokvqa + scienceqa)
+    # 4e. General VQA / STEM reasoning retention (aokvqa + scienceqa)
     vqa_subsets = ("aokvqa", "scienceqa")
     per_vqa = max(1, target_vqa_ret // len(vqa_subsets))
     for sub in vqa_subsets:
@@ -1073,6 +1127,51 @@ def run_stage_finevision(
     return seen_shas
 
 
+# ---------------------------------------------------------------------------
+# Stage 5: Pure-Open Text Instruction Retention (HuggingFaceH4/ultrachat_200k)
+# ---------------------------------------------------------------------------
+def run_stage_open_text(
+    *,
+    stage_dir: Path,
+    tmp_cache: Path,
+    target_rows: int = 5000,
+) -> None:
+    if _stage_is_complete(stage_dir):
+        logger.info("Stage open_text already complete at %s; reusing.", stage_dir)
+        return
+
+    ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+    rows: list[dict[str, Any]] = []
+    gkeys: list[str] = []
+    for idx, raw_row in enumerate(ds):
+        if len(rows) >= target_rows:
+            break
+        msgs = raw_row.get("messages") or []
+        if len(msgs) < 2 or msgs[0].get("role") != "user" or msgs[1].get("role") != "assistant":
+            continue
+        user = str(msgs[0].get("content") or "").strip()
+        asst = str(msgs[1].get("content") or "").strip()
+        if not user or not asst or len(user) > 2500 or len(asst) > 3500:
+            continue
+        rows.append(
+            make_halo_row(
+                system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+                user_text=user,
+                assistant_text=asst,
+                images=[],
+                answer=asst,
+                solution="",
+                confidence=1.0,
+                source="ultrachat_200k_train_sft",
+                task_type="self_replay_text",
+            )
+        )
+        pid = str(raw_row.get("prompt_id") or idx)
+        gkeys.append(f"ultrachat:{pid}")
+
+    _save_stage_chunked(rows, gkeys, stage_dir, tmp_cache)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build leak-free grounding_100k_v1 open dataset on CPU.")
     parser.add_argument("--output_dir", type=Path, required=True, help="Output directory (writes hf_dataset/ + stages/).")
@@ -1085,8 +1184,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--scale20k_dir",
         type=Path,
-        default=Path("/srv/fast/halo-data/scale_20k_v3/hf_dataset"),
-        help="Optional existing audited scale_20k_v3/hf_dataset to include as Stage 1.",
+        default=None,
+        help="Optional local scale_20k dataset (OFF by default to keep grounding_100k_v1 100% pure-open & model-agnostic).",
     )
     parser.add_argument("--phash_threshold", type=int, default=6)
     parser.add_argument("--test_fraction", type=float, default=0.02)
@@ -1112,7 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
     seen_shas: set[str] = set()
     stage_names: list[str] = []
 
-    if args.scale20k_dir.is_dir():
+    if args.scale20k_dir is not None and args.scale20k_dir.is_dir():
         seen_shas = run_stage_scale20k(
             scale20k_dir=args.scale20k_dir,
             eval_index=eval_index,
@@ -1129,12 +1228,12 @@ def main(argv: list[str] | None = None) -> int:
         seen_shas=seen_shas,
         stage_dir=stages_root / "coco_ref",
         tmp_cache=tmp_cache,
-        target_ref=80 if args.smoke else 18000,
-        target_multi_det=40 if args.smoke else 8000,
+        target_ref=80 if args.smoke else 20000,
+        target_multi_det=40 if args.smoke else 9000,
         target_single_det=30 if args.smoke else 5000,
         target_crop_det=15 if args.smoke else 2000,
-        target_absent=15 if args.smoke else 3000,
-        target_count=20 if args.smoke else 3000,
+        target_absent=15 if args.smoke else 2000,
+        target_count=20 if args.smoke else 2000,
         seed=args.seed,
     )
     stage_names.append("coco_ref")
@@ -1145,10 +1244,10 @@ def main(argv: list[str] | None = None) -> int:
         seen_shas=seen_shas,
         stage_dir=stages_root / "openimages",
         tmp_cache=tmp_cache,
-        target_multi_det=60 if args.smoke else 12000,
+        target_multi_det=60 if args.smoke else 16000,
         target_single_det=25 if args.smoke else 5000,
-        target_rot_det=15 if args.smoke else 2500,
-        target_absent=15 if args.smoke else 2500,
+        target_rot_det=15 if args.smoke else 4000,
+        target_absent=15 if args.smoke else 3000,
         seed=args.seed,
     )
     stage_names.append("openimages")
@@ -1159,9 +1258,9 @@ def main(argv: list[str] | None = None) -> int:
         seen_shas=seen_shas,
         stage_dir=stages_root / "doclaynet",
         tmp_cache=tmp_cache,
-        target_multi=40 if args.smoke else 6000,
-        target_single=20 if args.smoke else 3000,
-        target_absent=10 if args.smoke else 1000,
+        target_multi=40 if args.smoke else 7000,
+        target_single=20 if args.smoke else 3500,
+        target_absent=10 if args.smoke else 1500,
         seed=args.seed,
     )
     stage_names.append("doclaynet")
@@ -1172,13 +1271,21 @@ def main(argv: list[str] | None = None) -> int:
         seen_shas=seen_shas,
         stage_dir=stages_root / "finevision",
         tmp_cache=tmp_cache,
-        target_groundui=30 if args.smoke else 4000,
-        target_spatialsense=20 if args.smoke else 2000,
-        target_ocr_chart=20 if args.smoke else 2500,
-        target_vqa_ret=16 if args.smoke else 1500,
+        target_groundui=30 if args.smoke else 5000,
+        target_spatialsense=20 if args.smoke else 2500,
+        target_tallyqa=20 if args.smoke else 2000,
+        target_ocr_chart=20 if args.smoke else 3500,
+        target_vqa_ret=16 if args.smoke else 2000,
         seed=args.seed,
     )
     stage_names.append("finevision")
+
+    run_stage_open_text(
+        stage_dir=stages_root / "open_text",
+        tmp_cache=tmp_cache,
+        target_rows=40 if args.smoke else 5000,
+    )
+    stage_names.append("open_text")
 
     # Assemble all stages zero-copy via Arrow concatenate_datasets, then split strictly by image group_key!
     stage_datasets: list[Dataset] = []
