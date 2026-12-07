@@ -60,27 +60,51 @@ _NESTED_EXPERT_KEY_PATTERN = re.compile(rf"\.(?:{_CONTAINER_ALT})\.[A-Za-z_]\w*\
 LAZY_FAMILY_UNVERIFIED = "lazy_family_unverified"
 LAZY_QUANTIZED = "quantized_checkpoint"
 LAZY_NESTED_EXPERT_KEYS = "lazy_incompatible_expert_layout"
+# Mistral 3/4 composite and standalone text spellings that ship static per-matrix/per-expert FP8.
+_STATIC_FP8_MODEL_TYPES = frozenset((*MISTRAL4.model_types, *MISTRAL4.synced_dense_towers))
+
+
+def _checkpoint_quantization_config(config: dict) -> dict:
+    """The checkpoint's ``quantization_config`` dict, checking root first then ``text_config``."""
+    root = config.get("quantization_config")
+    if isinstance(root, dict) and root:
+        return root
+    text = config.get("text_config")
+    if isinstance(text, dict):
+        nested = text.get("quantization_config")
+        if isinstance(nested, dict) and nested:
+            return nested
+    return {}
 
 
 def is_native_mxfp4(config: dict) -> bool:
     """Whether a ``config.json`` describes an MXFP4 release of a family whose spec sets ``lazy_decodes_mxfp4``
     (``openai/gpt-oss-*``)."""
     spec = find_moe_family_spec(config.get("model_type"))
-    quantization = config.get("quantization_config") or {}
+    quantization = _checkpoint_quantization_config(config)
     return spec is not None and spec.lazy_decodes_mxfp4 and quantization.get("quant_method") == "mxfp4"
 
 
 def is_native_static_fp8(config: dict) -> bool:
     """Whether a ``config.json`` describes a Mistral 3/4 static FP8 release whose weights the lazy loaders decode to
     bf16 on the fly (matching ``convert_mistral4_bf16.py``)."""
-    spec = find_moe_family_spec(config.get("model_type"))
-    quantization = config.get("quantization_config") or {}
+    if config.get("model_type") not in _STATIC_FP8_MODEL_TYPES:
+        return False
+    quantization = _checkpoint_quantization_config(config)
     return (
-        spec is MISTRAL4
-        and quantization.get("quant_method") == "fp8"
+        quantization.get("quant_method") == "fp8"
         and quantization.get("fmt", "e4m3") == "e4m3"
         and not quantization.get("weight_block_size")
     )
+
+
+def is_native_static_fp8_checkpoint(model_path: str) -> bool:
+    """Whether ``model_path/config.json`` declares a Mistral 3/4 native static-FP8 checkpoint."""
+    try:
+        config = read_checkpoint_config(model_path, missing_ok=True) or {}
+    except (OSError, ValueError):
+        return False
+    return is_native_static_fp8(config)
 
 
 class ExpertKeyLayout(Enum):
@@ -112,7 +136,7 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
         return LAZY_FAMILY_UNVERIFIED
     frozen = frozen_quantized_experts and supports_frozen_experts(spec)
     if (
-        config.get("quantization_config")
+        _checkpoint_quantization_config(config)
         and not is_native_mxfp4(config)
         and not is_native_static_fp8(config)
         and not frozen

@@ -97,6 +97,10 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         raise MetaShellBuildError(
             f"Could not build a config-only meta-device shell for {model_class.__name__} ({type(e).__name__}: {e})."
         ) from e
+    # ``init_empty_weights`` re-wraps parameters on meta, which can sever ties built during ``__init__``; restoring
+    # them on the meta shell keeps tied shadows out of absent-module random init.
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
     _apply_fp32_dtype_plan(model, dtype)
     return model
 

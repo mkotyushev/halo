@@ -16,6 +16,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.nvlink import requested_nvlink_domain_size
 from halo.model_loading.lazy_safetensors.materialization import (
     SafetensorsWeightLoader,
     WeightAction,
@@ -62,25 +63,29 @@ def _uses_intra_node_broadcast(device: str, dtype: torch.dtype | None, *, broadc
 
 
 def _resolve_node_broadcast_scope() -> tuple[dist.ProcessGroup | None, int, int, int] | None:
-    """COLLECTIVE: ``(node_group, node_base_rank, local_rank, local_world_size)``, or ``None`` with <=1 rank/node."""
+    """COLLECTIVE: ``(broadcast_group, group_base_rank, local_rank, group_size)``, or ``None`` with <=1 rank/group.
+    Respects ``NVLINK_DOMAIN_SIZE`` when set (keeping sub-node NVLink islands apart or spanning an MNNVL domain) and
+    defaults to ``get_local_world_size()`` (one broadcast group per OS node)."""
     world = dist.get_world_size()
     local_world = get_local_world_size()
-    valid = local_world > 1 and world % local_world == 0
-    if not agree_across_ranks((valid, local_world)) or not valid:
+    domain = requested_nvlink_domain_size()
+    group_size = min(world, domain) if domain is not None else local_world
+    valid = group_size > 1 and world % group_size == 0
+    if not agree_across_ranks((valid, group_size)) or not valid:
         return None
     rank = dist.get_rank()
-    if local_world == world:
-        return None, 0, rank, local_world
+    if group_size == world:
+        return None, 0, rank, group_size
     default_group = dist.distributed_c10d._get_default_group()
     per_default = _node_broadcast_groups.setdefault(default_group, {})
-    cache_key = (world, local_world)
+    cache_key = (world, group_size)
     group = per_default.get(cache_key)
-    node_idx = rank // local_world
+    group_idx = rank // group_size
     if group is None:
-        rank_lists = [list(range(n * local_world, (n + 1) * local_world)) for n in range(world // local_world)]
-        group = per_default[cache_key] = build_groups(rank_lists, mine=node_idx, what="node_weight_broadcast")
-    node_base = node_idx * local_world
-    return group, node_base, rank - node_base, local_world
+        rank_lists = [list(range(n * group_size, (n + 1) * group_size)) for n in range(world // group_size)]
+        group = per_default[cache_key] = build_groups(rank_lists, mine=group_idx, what="node_weight_broadcast")
+    group_base = group_idx * group_size
+    return group, group_base, rank - group_base, group_size
 
 
 _SharedEntry = tuple[WeightPlan, tuple[int, ...], torch.dtype, int]
@@ -295,11 +300,13 @@ def load_planned_weights(
     fusion_tasks: list[FusionTask] | None = None,
     dropped_keys: Sequence[str] = (),
     broadcast_replicated: bool = False,
+    device: str | None = None,
 ) -> bool:
     """COLLECTIVE (the closing fence): stream ``plans`` into ``base.model``; returns whether any expert tensor arrived
     as this rank's slice. Every step defers a rank-local raise to the fence."""
     model, dtype = base.model, base.dtype
-    device = f"cuda:{get_local_rank()}" if torch.cuda.is_available() else "cpu"
+    if device is None:
+        device = f"cuda:{get_local_rank()}" if torch.cuda.is_available() else "cpu"
     guard = DeferredRankFailure(what)
     # Read on the shell before a fusion replaces parameters: a resume's coverage check groups tied aliases by
     # this identity-keyed state.
