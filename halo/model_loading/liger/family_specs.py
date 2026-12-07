@@ -62,6 +62,9 @@ class LigerFamilySpec:
     # Mistral-4 MLA attention classes whose Q/K/V prep (interleaved/rotate-half YaRN RoPE, llama-4 query scale,
     # KV split/broadcast-concat and `[B, S, H, D]` layout) runs through `halo/kernels/mistral4_mla.py`.
     mla_attention: tuple[str, ...] = ()
+    # Ministral-3 GQA attention classes whose Q/K rotate-half YaRN RoPE and llama-4 query scale run through
+    # `halo/kernels/ministral3_rope.py`.
+    gqa_rope_attention: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
     # Multimodal wrappers loading the family as their tower, whose head takes the same fused forward as `causal_lm`.
@@ -94,7 +97,14 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.mla_attention + self.causal_lm)
+            set(
+                self.rms_norm
+                + self.gated_rms_norm
+                + self.glu_mlp
+                + self.mla_attention
+                + self.gqa_rope_attention
+                + self.causal_lm
+            )
             - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
@@ -135,7 +145,14 @@ class LigerFamilySpec:
         # A role upstream also claims is caught at patch time, on the class upstream replaced.
         if self.delegates_to_upstream and not (
             self.modeling_module
-            and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.mla_attention or self.causal_lm)
+            and (
+                self.rms_norm
+                or self.gated_rms_norm
+                or self.glu_mlp
+                or self.mla_attention
+                or self.gqa_rope_attention
+                or self.causal_lm
+            )
         ):
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} delegates to upstream Liger but adds no role "
@@ -160,6 +177,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
         rms_norm=("Mistral4RMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("Mistral4MLP",),
         mla_attention=("Mistral4Attention",),
         causal_lm=("Mistral4ForCausalLM",),
@@ -172,7 +190,9 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("ministral3",),
         modeling_module="transformers.models.ministral3.modeling_ministral3",
         rms_norm=("Ministral3RMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("Ministral3MLP",),
+        gqa_rope_attention=("Ministral3Attention",),
         causal_lm=("Ministral3ForCausalLM",),
         wrapper_heads=(MISTRAL3_WRAPPER_HEAD,),
         flce_default=True,

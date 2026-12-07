@@ -15,6 +15,8 @@ from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLite
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
 from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
+from transformers.models.ministral3.modeling_ministral3 import Ministral3RMSNorm
+from transformers.models.mistral4.modeling_mistral4 import Mistral4RMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
@@ -77,7 +79,7 @@ def _compare(eager, native, act_dtype):
     return out_eager, out_native
 
 
-@pytest.mark.parametrize("norm_cls", [Qwen3MoeRMSNorm, Glm4MoeLiteRMSNorm])
+@pytest.mark.parametrize("norm_cls", [Qwen3MoeRMSNorm, Glm4MoeLiteRMSNorm, Ministral3RMSNorm, Mistral4RMSNorm])
 @pytest.mark.parametrize(
     ("act_dtype", "weight_dtype"),
     [(torch.bfloat16, torch.bfloat16), (torch.float32, torch.float32), (torch.bfloat16, torch.float32)],

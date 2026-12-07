@@ -11,17 +11,22 @@ import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers.functional import liger_rms_norm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.models.ministral3.modeling_ministral3 import (
+    eager_attention_forward as ministral3_eager_attention_forward,
+)
 from transformers.models.mistral4.modeling_mistral4 import eager_attention_forward
 
-from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
+from halo.kernels.ministral3_rope import fused_ministral3_qk_rope, warm_ministral3_rope_kernels
 from halo.kernels.mistral4_mla import (
     fused_mistral4_mla_kv_prep,
     fused_mistral4_mla_q_prep,
     warm_mistral4_mla_kernels,
 )
-from halo.model_loading.liger.cross_entropy import build_lce_forward
+from halo.model_loading.liger.cross_entropy import build_lce_forward, warm_flce_head
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -40,6 +45,10 @@ GLU_FLAGS = ("swiglu", "geglu")
 # The gates `fla`'s fused gated norm implements. Its kernel dispatches on the string with no else
 # branch, so a value it does not know applies no gate at all.
 _FLA_GATE_ACTIVATIONS = frozenset({"swish", "silu", "sigmoid"})
+
+# Above 16 MiB (B*S > 2048 at H=4096 in bf16), Liger's single-pass in-place llama RMSNorm beats the two-kernel
+# native llama path (F.rms_norm + weight * normed) and avoids saving the extra normalized activation.
+_NATIVE_LLAMA_RMS_MAX_BYTES = 16 * 1024 * 1024
 
 
 def _named_class(module: ModuleType, name: str, spec: LigerFamilySpec) -> type:
@@ -86,10 +95,19 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype, delegating
+    large contiguous CUDA tensors to Liger's single-pass llama kernel where HBM bandwidth dominates launch cost."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
+        if (
+            weight is not None
+            and hidden_states.is_cuda
+            and hidden_states.is_contiguous()
+            and weight.dtype == hidden_states.dtype
+            and hidden_states.numel() * hidden_states.element_size() > _NATIVE_LLAMA_RMS_MAX_BYTES
+        ):
+            return liger_rms_norm(hidden_states, weight, eps, offset=0.0, casting_mode="llama", in_place=True)
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
@@ -412,8 +430,287 @@ def _warm_mistral4_mla_modules(model: nn.Module) -> None:
             )
 
 
-def _mla_flag_on(flags: dict) -> bool:
-    return bool(flags.get("mla_attention", flags.get("rms_norm")))
+def _mla_flag_on(flags: dict, module: object = None) -> bool:
+    if "mla_attention" in flags:
+        return bool(flags["mla_attention"])
+    return bool(flags.get("rms_norm")) and (module is None or isinstance(module, ModuleType))
+
+
+def _gqa_rope_flag_on(flags: dict, module: object = None) -> bool:
+    if "gqa_rope_attention" in flags:
+        return bool(flags["gqa_rope_attention"])
+    return bool(flags.get("rms_norm")) and (module is None or isinstance(module, ModuleType))
+
+
+def _linear_cuda_weight(linear: nn.Module | None) -> torch.Tensor | None:
+    if linear is None:
+        return None
+    base = getattr(linear, "base_layer", linear)
+    weight = getattr(base, "weight", None)
+    if (
+        isinstance(weight, torch.Tensor)
+        and weight.is_cuda
+        and not weight.is_meta
+        and weight.ndim == 2
+        and not hasattr(weight, "_local_tensor")
+    ):
+        return weight
+    return None
+
+
+def _can_use_fused_ministral3_attention(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    position_ids: torch.Tensor | None,
+    cache,
+    kwargs: dict,
+) -> tuple[float, int] | None:
+    """``(llama_4_scaling_beta, original_max_position_embeddings)`` when ``module``'s call satisfies every
+    precondition of the fused Triton GQA RoPE + llama-4 scale kernel, else ``None`` to delegate to upstream
+    ``forward``."""
+    if not hidden_states.is_cuda or cache is not None or kwargs.get("past_key_values") is not None:
+        return None
+    if position_ids is None or position_ids.ndim != 2 or not position_ids.is_cuda or position_embeddings is None:
+        return None
+    cos, sin = position_embeddings
+    if (
+        cos.ndim != 3
+        or sin.ndim != 3
+        or not cos.is_cuda
+        or not sin.is_cuda
+        or cos.dtype != hidden_states.dtype
+        or sin.dtype != hidden_states.dtype
+    ):
+        return None
+    if torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"):
+        return None
+    head_dim = getattr(module, "head_dim", 0)
+    if head_dim <= 0 or head_dim % 2 != 0 or cos.shape[-1] != head_dim or sin.shape[-1] != head_dim:
+        return None
+    rope_params = getattr(module.config, "rope_parameters", None)
+    if not isinstance(rope_params, dict):
+        return None
+    beta = rope_params.get("llama_4_scaling_beta")
+    orig_max_pe = rope_params.get("original_max_position_embeddings")
+    if beta is None or orig_max_pe is None:
+        return None
+    return float(beta), int(orig_max_pe)
+
+
+def _ministral3_attention_forward(
+    self,
+    original_forward: Callable,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    cache=None,
+    **kwargs,
+):
+    """``Ministral3Attention.forward`` with fused Triton GQA rotate-half YaRN RoPE and llama-4 query scale directly in
+    ``[B, S, H, D]`` flash layout (zero-copy through ``transpose(1, 2)`` into FlashAttention); falls back cleanly on
+    CPU, KV-cache updates or non-standard shapes."""
+    scale_params = _can_use_fused_ministral3_attention(
+        self, hidden_states, position_embeddings, position_ids, cache, kwargs
+    )
+    if scale_params is None:
+        if "past_key_values" in kwargs and cache is None:
+            return original_forward(self, hidden_states, position_embeddings, attention_mask, position_ids, **kwargs)
+        return original_forward(
+            self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
+        )
+
+    beta, orig_max_pe = scale_params
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+
+    q_raw = self.q_proj(hidden_states).view(hidden_shape)
+    k_raw = self.k_proj(hidden_states).view(hidden_shape)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+    cos, sin = position_embeddings
+    query_states, key_states = fused_ministral3_qk_rope(
+        q_raw,
+        k_raw,
+        cos,
+        sin,
+        position_ids,
+        llama_4_scaling_beta=beta,
+        original_max_position_embeddings=orig_max_pe,
+    )
+    query_states = query_states.transpose(1, 2)
+    key_states = key_states.transpose(1, 2)
+
+    attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, ministral3_eager_attention_forward
+    )
+    attn_output, attn_weights = attention_interface(
+        self,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=0.0 if not self.training else self.attention_dropout,
+        scaling=self.scaling,
+        sliding_window=getattr(self.config, "sliding_window", None),
+        position_ids=position_ids,
+        **kwargs,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, attn_weights
+
+
+def _ministral3_instance_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    cache=None,
+    **kwargs,
+):
+    return _ministral3_attention_forward(
+        self,
+        type(self).forward,
+        hidden_states,
+        position_embeddings,
+        attention_mask,
+        position_ids,
+        cache=cache,
+        **kwargs,
+    )
+
+
+def _fused_ministral3_attention_class(original: type) -> type:
+    """``original`` with fused Triton GQA RoPE + llama-4 query scale; ``_rebrand`` preserves ``Ministral3Attention`` so
+    TP/CP/PEFT lookups match unchanged."""
+
+    class _FusedMinistral3Attention(original):
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+            attention_mask: torch.Tensor | None,
+            position_ids: torch.Tensor,
+            cache=None,
+            **kwargs,
+        ):
+            return _ministral3_attention_forward(
+                self,
+                original.forward,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                position_ids,
+                cache=cache,
+                **kwargs,
+            )
+
+    return _rebrand(_FusedMinistral3Attention, original, "gqa_rope_attention")
+
+
+def _warm_ministral3_attention_modules(model: nn.Module) -> None:
+    """Compile the fused Ministral-3 Q/K RoPE kernels once per unique head_dim/dtype at model finalization."""
+    seen: set[tuple] = set()
+    for module in model.modules():
+        bound = module.__dict__.get("forward")
+        is_patched = getattr(type(module), _PATCHED_MARKER, None) == "gqa_rope_attention" or (
+            isinstance(bound, functools.partial) and bound.func is _ministral3_instance_forward
+        )
+        if not is_patched:
+            continue
+        q_w = _linear_cuda_weight(getattr(module, "q_proj", None))
+        k_w = _linear_cuda_weight(getattr(module, "k_proj", None))
+        head_dim = getattr(module, "head_dim", 0)
+        if q_w is None or k_w is None or head_dim <= 0 or head_dim % 2 != 0:
+            continue
+        n_q_heads = max(1, q_w.shape[0] // head_dim)
+        n_k_heads = max(1, k_w.shape[0] // head_dim)
+        dtypes = [q_w.dtype]
+        if q_w.dtype == torch.float32 and torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+        for dtype in dtypes:
+            key = (q_w.device, dtype, head_dim)
+            if key in seen:
+                continue
+            seen.add(key)
+            warm_ministral3_rope_kernels(
+                n_q_heads=n_q_heads,
+                n_k_heads=n_k_heads,
+                head_dim=head_dim,
+                device=q_w.device,
+                dtype=dtype,
+            )
+
+
+def _warm_native_llama_rms_norm_modules(model: nn.Module) -> None:
+    """Compile Liger's single-pass llama RMSNorm kernel once per unique ``(device, dtype, hidden_size)`` for native
+    llama norms that route large contiguous CUDA tensors through it."""
+    seen: set[tuple] = set()
+    for module in model.modules():
+        if getattr(module, "native_rms_casting_mode", None) != "llama":
+            continue
+        weight = getattr(module, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or not weight.is_cuda
+            or weight.is_meta
+            or weight.ndim != 1
+            or hasattr(weight, "_local_tensor")
+        ):
+            continue
+        eps = _norm_epsilon(module)
+        hidden_size = weight.shape[0]
+        dtypes = [weight.dtype]
+        if weight.dtype == torch.float32 and torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+        with (
+            torch.inference_mode(False),
+            torch.enable_grad(),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+        ):
+            for dtype in dtypes:
+                key = (weight.device, dtype, hidden_size)
+                if key in seen:
+                    continue
+                seen.add(key)
+                w = torch.ones(hidden_size, device=weight.device, dtype=dtype, requires_grad=True)
+                x = torch.zeros((4, hidden_size), device=weight.device, dtype=dtype, requires_grad=True)
+                out = liger_rms_norm(x, w, eps, offset=0.0, casting_mode="llama", in_place=True)
+                torch.autograd.grad(out.sum(), (x, w))
+
+
+def _warm_fused_glu_modules(model: nn.Module) -> None:
+    """Compile ``_FusedGLU`` forward and backward kernels once per unique ``(device, dtype, combine, width)`` at model
+    finalization so step 1 takes no cold Triton JIT stall."""
+    seen: set[tuple] = set()
+    for module in model.modules():
+        combine = getattr(module, _GLU_MUL_ATTR, None)
+        if not isinstance(combine, GluCombine):
+            continue
+        gate_w = _linear_cuda_weight(getattr(module, "gate_proj", None))
+        if gate_w is None:
+            continue
+        width = gate_w.shape[0]
+        dtypes = [gate_w.dtype]
+        if gate_w.dtype == torch.float32 and torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+        with (
+            torch.inference_mode(False),
+            torch.enable_grad(),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+        ):
+            for dtype in dtypes:
+                key = (gate_w.device, dtype, combine, width)
+                if key in seen:
+                    continue
+                seen.add(key)
+                gate = torch.zeros((4, width), device=gate_w.device, dtype=dtype, requires_grad=True)
+                up = torch.zeros((4, width), device=gate_w.device, dtype=dtype, requires_grad=True)
+                out = combine(gate, up)
+                torch.autograd.grad(out.sum(), (gate, up))
 
 
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
@@ -425,6 +722,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
                 setattr(module, name, _rms_norm_class(original, spec))
+        if spec.rms_norm and spec.rms_norm_kernel == "native" and spec.rms_norm_casting_mode == "llama":
+            register_kernel_warmup(_warm_native_llama_rms_norm_modules)
         for name in spec.gated_rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
@@ -436,15 +735,24 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "glu_mlp":
                 setattr(module, name, _fused_glu_mlp_class(original))
+        register_kernel_warmup(_warm_fused_glu_modules)
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
 
-    if _mla_flag_on(flags) and spec.mla_attention:
+    if _mla_flag_on(flags, module) and spec.mla_attention:
         for name in spec.mla_attention:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "mla_attention":
                 setattr(module, name, _fused_mistral4_mla_attention_class(original))
         register_kernel_warmup(_warm_mistral4_mla_modules)
         patched.append(f"MLA({', '.join(spec.mla_attention)})")
+
+    if _gqa_rope_flag_on(flags, module) and spec.gqa_rope_attention:
+        for name in spec.gqa_rope_attention:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "gqa_rope_attention":
+                setattr(module, name, _fused_ministral3_attention_class(original))
+        register_kernel_warmup(_warm_ministral3_attention_modules)
+        patched.append(f"GQARoPE({', '.join(spec.gqa_rope_attention)})")
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
@@ -466,6 +774,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
                     require_applied_flag=True,
                 ),
             )
+        register_kernel_warmup(warm_flce_head)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.fused_heads)})")
 
     return patched
@@ -487,6 +796,8 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
+                    if spec.rms_norm_casting_mode == "llama":
+                        register_kernel_warmup(_warm_native_llama_rms_norm_modules)
                 else:
                     _configure_liger_rms_norm(
                         module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode
@@ -507,6 +818,8 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             if fused_mul is not None:
                 setattr(module, _GLU_MUL_ATTR, fused_mul)
                 _bind_forward(module, _fused_glu_forward)
+        if spec.glu_mlp:
+            register_kernel_warmup(_warm_fused_glu_modules)
     if _mla_flag_on(flags) and spec.mla_attention:
         for module in model.modules():
             if type(module).__name__ not in spec.mla_attention:
@@ -515,9 +828,21 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                 continue
             _bind_forward(module, _mistral4_mla_instance_forward)
         register_kernel_warmup(_warm_mistral4_mla_modules)
+    if _gqa_rope_flag_on(flags) and spec.gqa_rope_attention:
+        for module in model.modules():
+            if type(module).__name__ not in spec.gqa_rope_attention:
+                continue
+            if (
+                getattr(type(module), _PATCHED_MARKER, None) == "gqa_rope_attention"
+                and "forward" not in module.__dict__
+            ):
+                continue
+            _bind_forward(module, _ministral3_instance_forward)
+        register_kernel_warmup(_warm_ministral3_attention_modules)
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.fused_heads:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
         model.forward = MethodType(
             build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, type(model).forward), model
         )
+        register_kernel_warmup(warm_flce_head)

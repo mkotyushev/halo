@@ -430,3 +430,50 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
         return chunked_token_sum(functools.partial(chunk_ce, frozen_head), hidden, targets, chunk_rows)
 
     return score
+
+
+def warm_flce_head(model: nn.Module) -> None:
+    """Compile the FLCE forward and backward kernels once at model finalization on a tiny dummy slice against the
+    detached ``lm_head.weight`` (never writing parameter gradients)."""
+    if not _has_applied_flce(getattr(model, "config", None)):
+        return
+    head = (
+        model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else getattr(model, "lm_head", None)
+    )
+    if head is None or getattr(head, "bias", None) is not None:
+        return
+    weight = getattr(head, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or not weight.is_cuda
+        or weight.is_meta
+        or weight.ndim != 2
+        or hasattr(weight, "_local_tensor")
+        or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return
+    vocab_size, hidden_size = weight.shape
+    dtypes = [weight.dtype]
+    if weight.dtype == torch.float32 and torch.cuda.is_bf16_supported():
+        dtypes.append(torch.bfloat16)
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+    ):
+        for dtype in dtypes:
+            w = weight.detach() if weight.dtype == dtype else weight.detach().to(dtype)
+            hidden = torch.zeros((1, 4, hidden_size), device=weight.device, dtype=dtype, requires_grad=True)
+            labels = torch.zeros((1, 4), device=weight.device, dtype=torch.long)
+            result = LigerForCausalLMLoss(
+                hidden_states=hidden,
+                lm_head_weight=w,
+                labels=labels,
+                hidden_size=hidden_size,
+                num_items_in_batch=3,
+                return_token_accuracy=True,
+                chunk_mem_const=_flce_chunk_mem_const(hidden, vocab_size),
+            )
+            loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
+            del token_accuracy
+            torch.autograd.grad(loss, (hidden,))

@@ -350,7 +350,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "Mistral4MLP"
@@ -358,6 +358,7 @@
    "mla_attention": [
     "Mistral4Attention"
    ],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Mistral4ForCausalLM"
    ],
@@ -386,12 +387,15 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "Ministral3MLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [
+    "Ministral3Attention"
+   ],
    "causal_lm": [
     "Ministral3ForCausalLM"
    ],
@@ -424,6 +428,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "ZayaForCausalLM"
    ],
@@ -448,6 +453,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "DeepseekV4ForCausalLM"
    ],
@@ -476,6 +482,7 @@
     "Glm4MoeLiteMLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Glm4MoeLiteForCausalLM"
    ],
@@ -504,6 +511,7 @@
     "LagunaMLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "LagunaForCausalLM"
    ],
@@ -538,6 +546,7 @@
    ],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -562,6 +571,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "NemotronHForCausalLM"
    ],
@@ -589,6 +599,7 @@
    ],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -616,6 +627,7 @@
     "Qwen3_5MoeMLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -644,6 +656,7 @@
     "Qwen3NextMLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -668,6 +681,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Qwen4ExpForCausalLM"
    ],
@@ -694,6 +708,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -720,6 +735,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -748,6 +764,7 @@
     "Gemma4TextMLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -774,6 +791,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -799,6 +817,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -824,6 +843,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -849,6 +869,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -873,6 +894,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Lfm2ForCausalLM"
    ],
@@ -899,6 +921,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Lfm2MoeForCausalLM"
    ],
@@ -925,6 +948,7 @@
     "Cohere2MLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Cohere2ForCausalLM"
    ],
@@ -953,6 +977,7 @@
     "Cohere2MoeMLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [
     "Cohere2MoeForCausalLM"
    ],
@@ -980,6 +1005,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -1005,6 +1031,7 @@
    "gated_rms_norm": [],
    "glu_mlp": [],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -1032,6 +1059,7 @@
     "BailingMoeV2MLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
@@ -1061,6 +1089,7 @@
     "BailingMoeV3MLP"
    ],
    "mla_attention": [],
+   "gqa_rope_attention": [],
    "causal_lm": [],
    "wrapper_heads": [],
    "fp32_logits": false,
