@@ -160,6 +160,15 @@ def run_vlm_processor(processor, texts, row_images, **overrides):
     kwargs = {"text": texts, "return_tensors": "pt", "add_special_tokens": False, **overrides}
     if any(row_images):
         kwargs["images"] = [list(images) for images in row_images]
+        # PixtralImageProcessorFast ships do_pad=None on Ministral-3 checkpoints, causing torch.stack to fail when a
+        # batch mixes aspect ratios even though PixtralVisionModel slices each image cleanly by image_sizes.
+        image_processor = getattr(processor, "image_processor", None)
+        if (
+            image_processor is not None
+            and hasattr(image_processor, "_pad_for_batching")
+            and getattr(image_processor, "do_pad", False) is None
+        ):
+            kwargs.setdefault("do_pad", True)
     try:
         return processor(**kwargs)
     except StopIteration as exc:
