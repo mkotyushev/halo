@@ -283,6 +283,15 @@ def test_is_native_static_fp8_covers_dense_mistral3_and_rejects_other_formats(
             assert blocker == LAZY_QUANTIZED
 
 
+def test_resolve_lazy_whole_device_respects_cpu_device_maps() -> None:
+    with patch.object(torch.cuda, "is_available", return_value=True):
+        assert whole_model._resolve_lazy_whole_device(place_on_device=True, device_map=None) == ("cuda:0", True)
+        assert whole_model._resolve_lazy_whole_device(place_on_device=False, device_map=None) == ("cpu", False)
+        assert whole_model._resolve_lazy_whole_device(place_on_device=False, device_map="cpu") == ("cpu", False)
+        assert whole_model._resolve_lazy_whole_device(place_on_device=False, device_map={"": "cpu"}) == ("cpu", False)
+        assert whole_model._resolve_lazy_whole_device(place_on_device=False, device_map={"": 0}) == ("cuda:0", True)
+
+
 def test_should_load_whole_model_lazy_routing_matrix(dense_mistral3_fixtures: dict[str, str], tmp_path: Path):
     bf16_dir = dense_mistral3_fixtures["untied_bf16"]
     fp8_dir = dense_mistral3_fixtures["raw_fp8"]

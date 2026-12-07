@@ -1,0 +1,214 @@
+# Mistral optimization track (`opt-mistral`) benchmark rows.
+# Mirrors scripts/benchmarks/reference/rows.yaml without modifying any reference-kit file.
+# Every row pins its HuggingFace model and dataset revision so canonical data and weight loads are reproducible.
+
+defaults:
+  steps: 25
+  measured_from_step: 6
+  max_batch_probe: 6
+  min_batch: 1
+  unit: tokens
+  checks:
+    - batch_digests
+    - step1_loss
+    - loss_band
+    - loss_mean
+  points:
+    - {seq: 1024, batch: 1}
+    - {seq: 1024, batch: max}
+    - {seq: 2048, batch: 1}
+    - {seq: 2048, batch: max}
+    - {seq: 4096, batch: 1}
+    - {seq: 4096, batch: max}
+    - {seq: 8192, batch: 1}
+    - {seq: 8192, batch: max}
+    - {seq: 16384, batch: 1}
+    - {seq: 16384, batch: max}
+    - {seq: 32768, batch: 1}
+    - {seq: 32768, batch: max}
+
+rows:
+  ministral-3-8b-sft-lora-1gpu:
+    category: sft-step-time
+    method: sft
+    status: automated
+    launcher: python
+    nproc: 1
+    script: scripts/training/sft.py
+    config: scripts/benchmarks/opt_mistral/configs/ministral-3-8b-sft-lora-1gpu.yaml
+    max_batch_tokens: 65536
+    env:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    model:
+      id: mistralai/Ministral-3-8B-Instruct-2512-BF16
+      revision: fb3313d27dd71163eb24636a1845883489b542f2
+    fp8_model:
+      id: mistralai/Ministral-3-8B-Instruct-2512
+      revision: d2ff65a33fc5f72d77a65a2bc366feefd44ca320
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    notes: >
+      Primary fast (<10 min) single-GPU run.command candidate for opt-mistral:
+      Ministral-3-8B LoRA SFT (r=64 on language model projections) across 1k..32k x {1, max}.
+
+  ministral-3-8b-sft-fsdp8:
+    category: sft-step-time
+    method: sft
+    status: automated
+    launcher: torchrun
+    nproc: 8
+    script: scripts/training/sft.py
+    config: scripts/benchmarks/opt_mistral/configs/ministral-3-8b-sft-fsdp8.yaml
+    max_batch_tokens: 65536
+    env:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    model:
+      id: mistralai/Ministral-3-8B-Instruct-2512-BF16
+      revision: fb3313d27dd71163eb24636a1845883489b542f2
+    fp8_model:
+      id: mistralai/Ministral-3-8B-Instruct-2512
+      revision: d2ff65a33fc5f72d77a65a2bc366feefd44ca320
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    notes: >
+      8-GPU FSDP2 full SFT on Ministral-3-8B across 1k..32k x {1, max}; also pairs with
+      BF16 NVLink broadcast and native static-FP8 load ablation.
+
+  devstral-small-2-24b-sft-fsdp8:
+    category: sft-step-time
+    method: sft
+    status: automated
+    launcher: torchrun
+    nproc: 8
+    script: scripts/training/sft.py
+    config: scripts/benchmarks/opt_mistral/configs/devstral-small-2-24b-sft-fsdp8.yaml
+    max_batch_tokens: 65536
+    env:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    model:
+      id: mistralai/Devstral-Small-2-24B-Instruct-2512
+      revision: d9ff3a2e073c5593f4d4fef4513eb067e862839f
+    fp8_model:
+      id: mistralai/Devstral-Small-2-24B-Instruct-2512
+      revision: d9ff3a2e073c5593f4d4fef4513eb067e862839f
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    notes: >
+      Devstral-Small-2-24B 8-GPU FSDP2 full SFT transfer benchmark. Set OPT_DEVSTRAL_BF16
+      to a converted BF16 directory for fair base vs head SFT step timing; Stage-2 load ablation
+      also benchmarks direct native static-FP8 loading.
+
+  devstral-small-2-24b-sft-lora-fsdp8:
+    category: sft-step-time
+    method: sft
+    status: automated
+    launcher: torchrun
+    nproc: 8
+    script: scripts/training/sft.py
+    config: scripts/benchmarks/opt_mistral/configs/devstral-small-2-24b-sft-lora-fsdp8.yaml
+    max_batch_tokens: 65536
+    env:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    model:
+      id: mistralai/Devstral-Small-2-24B-Instruct-2512
+      revision: d9ff3a2e073c5593f4d4fef4513eb067e862839f
+    fp8_model:
+      id: mistralai/Devstral-Small-2-24B-Instruct-2512
+      revision: d9ff3a2e073c5593f4d4fef4513eb067e862839f
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    notes: >
+      Devstral-Small-2-24B 8-GPU FSDP2 LoRA (r=64) transfer benchmark. Set OPT_DEVSTRAL_BF16
+      to a converted BF16 directory for base vs head SFT step comparison.
+
+  mistral-small-4-119b-sft-lora-ep8:
+    category: sft-step-time
+    method: sft
+    status: automated
+    launcher: torchrun
+    nproc: 8
+    script: scripts/training/sft.py
+    config: scripts/benchmarks/opt_mistral/configs/mistral-small-4-119b-sft-lora-ep8.yaml
+    max_batch_tokens: 49152
+    env:
+      HALO_EP_SHARED_OVERLAP: "1"
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    model:
+      id: mistralai/Mistral-Small-4-119B-2603
+      revision: a11f36bebf709121056b1dbcc943d1c6afbe494d
+    fp8_model:
+      id: mistralai/Mistral-Small-4-119B-2603
+      revision: a11f36bebf709121056b1dbcc943d1c6afbe494d
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    notes: >
+      Mistral-Small-4-119B EP=8 LoRA (r=32, MLA + expert projections) across 1k..32k x {1, max}.
+      Requires REF_MISTRAL4_BF16 exported to the converted BF16 checkpoint directory for base parity.
+
+  ministral-3-8b-data-processing:
+    category: data-processing
+    method: data-processing
+    status: automated
+    launcher: preparation
+    nproc: 0
+    script: scripts/benchmarks/reference/preparation.py
+    config: scripts/benchmarks/opt_mistral/configs/ministral-3-8b-prep.yaml
+    steps: 1
+    max_batch_probe: 0
+    unit: rows
+    checks:
+      - batch_digests
+    points:
+      - {seq: 4096, batch: 1}
+    env:
+      HALO_DATASET_NUM_PROC: "16"
+    model:
+      id: mistralai/Ministral-3-8B-Instruct-2512-BF16
+      revision: fb3313d27dd71163eb24636a1845883489b542f2
+    dataset:
+      id: HuggingFaceFW/fineweb-edu
+      split: train
+      file: sample/10BT/000_00000.parquet
+      revision: 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9
+      rows: 20000
+    notes: >
+      Stage-1 CPU data-processing ablation over FineWeb-Edu using the Ministral-3-8B tokenizer.
+
+  ministral-3-8b-tokenization:
+    category: tokenization
+    method: tokenization
+    status: automated
+    launcher: preparation
+    nproc: 0
+    script: scripts/benchmarks/reference/preparation.py
+    config: scripts/benchmarks/opt_mistral/configs/ministral-3-8b-prep.yaml
+    steps: 1
+    max_batch_probe: 0
+    unit: text-tokens
+    checks:
+      - batch_digests
+    points:
+      - {seq: 4096, batch: 1}
+    env:
+      HALO_DATASET_NUM_PROC: "16"
+    model:
+      id: mistralai/Ministral-3-8B-Instruct-2512-BF16
+      revision: fb3313d27dd71163eb24636a1845883489b542f2
+    dataset:
+      id: HuggingFaceFW/fineweb-edu
+      split: train
+      file: sample/10BT/000_00000.parquet
+      revision: 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9
+      rows: 20000
+    notes: >
+      Stage-1 CPU tokenization ablation over FineWeb-Edu using the Ministral-3-8B tokenizer.
