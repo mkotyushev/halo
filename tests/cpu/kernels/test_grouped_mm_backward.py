@@ -1,11 +1,14 @@
-"""The ``halo/kernels/grouped_mm.py`` autograd wrapper, with a CPU reference for the CUDA-only ``F.grouped_mm``.
-The reference enforces the kernel's matching-dtype and int32-offsets contracts, so a leak fails as on device."""
+"""The ``halo/kernels/grouped_mm.py`` autograd wrappers (bf16 and FP32-master), with a CPU reference for the CUDA-only
+``F.grouped_mm``. The reference enforces the kernel's matching-dtype and int32-offsets contracts."""
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional
 
-from halo.kernels.grouped_mm import grouped_mm
+import halo.kernels.grouped_mm as grouped_mm_mod
+from halo.kernels.grouped_mm import fp32_weight_grouped_mm, grouped_mm
+from halo.optimizers.adamw_bf16 import AdamWBF16
 
 
 def _reference_grouped_mm(mat_a, mat_b, offs=None):
@@ -44,6 +47,108 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     out.float().sum().backward()
     assert mat_a.grad is not None and mat_a.grad.dtype == torch.bfloat16
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("weight_cacheable", [True, False])
+@pytest.mark.parametrize("accumulate_into_grad", [True, False])
+@pytest.mark.parametrize("offs_vals", [[3, 6], [0, 6], [6, 6]])
+def test_fp32_weight_grouped_mm_matches_reference_across_grad_accum(weight_cacheable, accumulate_into_grad, offs_vals):
+    torch.manual_seed(1)
+    w_ref = nn.Parameter(torch.randn(2, 8, 4, dtype=torch.float32))
+    w_got = nn.Parameter(w_ref.detach().clone())
+    offs = torch.tensor(offs_vals, dtype=torch.int64)
+
+    for micro in range(3):
+        x_base = torch.randn(6, 8, dtype=torch.bfloat16)
+        g_out = torch.randn(6, 4, dtype=torch.bfloat16)
+        x_ref = x_base.clone().requires_grad_(True)
+        x_got = x_base.clone().requires_grad_(True)
+
+        y_ref = grouped_mm(x_ref, w_ref.to(torch.bfloat16), offs=offs)
+        y_got = fp32_weight_grouped_mm(
+            x_got,
+            w_got,
+            offs=offs,
+            out_dtype=torch.bfloat16,
+            weight_cacheable=weight_cacheable,
+            accumulate_into_grad=accumulate_into_grad,
+        )
+        assert torch.equal(y_ref, y_got), f"forward mismatch at microstep {micro}"
+
+        y_ref.backward(g_out)
+        y_got.backward(g_out)
+        assert torch.equal(x_ref.grad, x_got.grad), f"grad_a mismatch at microstep {micro}"
+        assert w_got.grad is not None and w_got.grad.dtype == torch.float32
+        assert torch.equal(w_ref.grad, w_got.grad), f"grad_w mismatch at microstep {micro}"
+
+
+def test_fp32_weight_grouped_mm_supports_frozen_weight_and_autograd_grad():
+    torch.manual_seed(2)
+    x = torch.randn(6, 8, dtype=torch.bfloat16, requires_grad=True)
+    w_frozen = nn.Parameter(torch.randn(2, 8, 4, dtype=torch.float32), requires_grad=False)
+    offs = torch.tensor([2, 6], dtype=torch.int32)
+    out = fp32_weight_grouped_mm(
+        x, w_frozen, offs=offs, out_dtype=torch.bfloat16, weight_cacheable=True, accumulate_into_grad=False
+    )
+    out.float().sum().backward()
+    assert x.grad is not None and w_frozen.grad is None
+
+    # torch.autograd.grad with accumulate_into_grad=False returns exact fp32 grad and leaves w.grad None.
+    w_train = nn.Parameter(torch.randn(2, 8, 4, dtype=torch.float32))
+    x2 = torch.randn(6, 8, dtype=torch.bfloat16, requires_grad=True)
+    y = fp32_weight_grouped_mm(
+        x2, w_train, offs=offs, out_dtype=torch.bfloat16, weight_cacheable=True, accumulate_into_grad=False
+    )
+    gx, gw = torch.autograd.grad(y.float().sum(), (x2, w_train))
+    assert gx.dtype == torch.bfloat16 and gw.dtype == torch.float32
+    assert w_train.grad is None
+
+
+@pytest.mark.parametrize(
+    "build_opt",
+    [
+        lambda p: torch.optim.SGD([p], lr=0.1),
+        lambda p: torch.optim.AdamW([p], lr=0.1, fused=True),
+        lambda p: AdamWBF16([("w", p)], lr=0.1),
+    ],
+    ids=["sgd", "adamw_fused", "adamw_bf16"],
+)
+def test_fp32_weight_cache_hits_within_step_and_invalidates_after_optimizer_step(build_opt):
+    torch.manual_seed(3)
+    w = nn.Parameter(torch.randn(2, 8, 4, dtype=torch.float32))
+    opt = build_opt(w)
+    offs = torch.tensor([3, 6], dtype=torch.int32)
+    x = torch.randn(6, 8, dtype=torch.bfloat16)
+
+    y1 = fp32_weight_grouped_mm(x, w, offs=offs, out_dtype=torch.bfloat16, weight_cacheable=True)
+    cached_v0 = grouped_mm_mod._fp32_weight_cast_cache.get(w, (w._version, torch.bfloat16))
+    assert cached_v0 is not None
+    # Second forward (e.g. GC recompute / grad_accum) hits the exact cached tensor.
+    y2 = fp32_weight_grouped_mm(x, w, offs=offs, out_dtype=torch.bfloat16, weight_cacheable=True)
+    assert torch.equal(y1, y2)
+    assert grouped_mm_mod._fp32_weight_cast_cache.get(w, (w._version, torch.bfloat16)) is cached_v0
+
+    # Optimizer step advances _version so the next forward casts the updated master weight.
+    w.grad = torch.randn_like(w)
+    opt.step()
+    y_stepped = fp32_weight_grouped_mm(x, w, offs=offs, out_dtype=torch.bfloat16, weight_cacheable=True)
+    y_expected = grouped_mm(x, w.detach().to(torch.bfloat16), offs=offs)
+    assert torch.equal(y_stepped, y_expected)
+    assert not torch.equal(y_stepped, y1)
+
+
+def test_fp32_weight_cache_respects_headroom_gate(monkeypatch):
+    monkeypatch.setattr(grouped_mm_mod, "_has_bf16_cache_headroom", lambda weight, dtype: False)
+    torch.manual_seed(4)
+    w = nn.Parameter(torch.randn(2, 8, 4, dtype=torch.float32))
+    x = torch.randn(6, 8, dtype=torch.bfloat16, requires_grad=True)
+    offs = torch.tensor([3, 6], dtype=torch.int32)
+    out = fp32_weight_grouped_mm(
+        x, w, offs=offs, out_dtype=torch.bfloat16, weight_cacheable=True, accumulate_into_grad=True
+    )
+    assert grouped_mm_mod._fp32_weight_cast_cache.get(w, (w._version, torch.bfloat16)) is None
+    out.float().sum().backward()
+    assert w.grad is not None and w.grad.dtype == torch.float32
 
 
 if __name__ == "__main__":

@@ -7,12 +7,13 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, fp32_weight_grouped_mm, warm_fp32_cast_add_kernel
 from halo.kernels.histogram import warm_histogram_kernels
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
@@ -53,6 +54,8 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # True while ``_warm_expert_gemm`` probes backward with ``torch.autograd.grad``, which needs returned weight grads.
+    _warming_expert_gemm: bool = False
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -195,6 +198,7 @@ class EPExpertComputeMixin:
         also has a kernel for long groups, which these few rows per expert never reach."""
         experts, adapters_enabled = self.experts_per_rank, self._expert_adapters_enabled
         self._expert_adapters_enabled = True
+        self._warming_expert_gemm = True
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
@@ -206,11 +210,14 @@ class EPExpertComputeMixin:
                     with torch.amp.autocast("cuda", dtype=dtype):
                         out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
                     torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
+            if self.fp32_experts:
+                warm_fp32_cast_add_kernel(device)
             if self._lowp is not None and self._lowp.native and self._lowp.backward_precision == "fp8":
                 for _, bank in self._base_expert_named_params():
                     if bank.ndim == 3 and bank.requires_grad:  # [E, K, N]; a bias has no GEMM of its own
                         warm_fp8_wgrad(*bank.shape, dtype, device)
         finally:
+            self._warming_expert_gemm = False
             self._expert_adapters_enabled = adapters_enabled
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
@@ -319,7 +326,27 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        if weight.dtype == out_dtype:
+            return self._grouped_mm(x, weight, offs=offs)
+        lowp_active = self._lowp is not None and self._lowp.enabled
+        if not lowp_active and weight.dtype == torch.float32 and out_dtype == torch.bfloat16:
+            is_plain_leaf = weight.is_leaf and not isinstance(weight, DTensor)
+            direct_grad = (
+                is_plain_leaf
+                and weight.requires_grad
+                and not self._warming_expert_gemm
+                and not getattr(weight, "_post_accumulate_grad_hooks", None)
+            )
+            return fp32_weight_grouped_mm(
+                x,
+                weight,
+                offs=offs,
+                out_dtype=out_dtype,
+                weight_cacheable=self._lowp_weight_cacheable and is_plain_leaf,
+                accumulate_into_grad=direct_grad,
+            )
+        return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
         self,

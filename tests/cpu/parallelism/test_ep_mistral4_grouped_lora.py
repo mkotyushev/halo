@@ -114,15 +114,17 @@ def test_expert_proj_skips_redundant_adapter_cast_when_dtype_matches(fp32_expert
         starts = [0, *ends[:-1]]
         return torch.cat([mat_a[s:e] @ mat_b[g] for g, (s, e) in enumerate(zip(starts, ends, strict=True))], dim=0)
 
+    monkeypatch.setattr(layer, "_expert_base_proj", lambda x_, attr, offs_, dt: torch.zeros(x_.shape[0], 64, dtype=dt))
     monkeypatch.setattr(layer, "_grouped_mm", fake_grouped_mm)
     x = torch.randn(4, 32, dtype=torch.bfloat16)
     offs = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
     out = layer._expert_proj(x, "gate_up_proj", offs, torch.bfloat16)
     assert out.shape == (4, 64)
+    assert len(seen_weights) == 2
     assert all(w.dtype == torch.bfloat16 for w in seen_weights)
     if not fp32_experts:
-        assert seen_weights[1] is layer.gate_up_proj_lora_A
-        assert seen_weights[2] is layer.gate_up_proj_lora_B
+        assert seen_weights[0] is layer.gate_up_proj_lora_A
+        assert seen_weights[1] is layer.gate_up_proj_lora_B
 
 
 if __name__ == "__main__":
