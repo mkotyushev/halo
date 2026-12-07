@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd import Function
+from torch.optim.optimizer import register_optimizer_step_pre_hook
 
 from halo.kernels.lowp.quantization import WeightVersionCache
 
@@ -23,8 +24,24 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 _BF16_CACHE_HEADROOM_BYTES = 16 * 1024 * 1024 * 1024
 _CAST_ADD_BLOCK_SIZE = 4096
 
-# Per-step bf16 cast cache for plain FP32 expert weights; invalidated automatically on optimizer step via ``_version``.
+# Per-step bf16 cast cache for plain FP32 expert weights; invalidated automatically on optimizer step via ``_version``
+# and evicted in a pre-step hook so cached bf16 banks are freed before AdamW allocates optimizer states on step 1.
 _fp32_weight_cast_cache = WeightVersionCache()
+_fp32_cache_eviction_registered = False
+
+
+def _evict_stepped_fp32_casts(optimizer: torch.optim.Optimizer, args, kwargs) -> None:
+    stepped = {id(param) for group in optimizer.param_groups for param in group["params"]}
+    for weight in _fp32_weight_cast_cache.weights():
+        if id(weight) in stepped:
+            _fp32_weight_cast_cache.put(weight, (), None)
+
+
+def _ensure_steps_evict_fp32_casts() -> None:
+    global _fp32_cache_eviction_registered
+    if not _fp32_cache_eviction_registered:
+        register_optimizer_step_pre_hook(_evict_stepped_fp32_casts)
+        _fp32_cache_eviction_registered = True
 
 
 @triton.jit(do_not_specialize=["n_elems"])
@@ -58,6 +75,7 @@ def _resolve_cast_weight(
         # Release any stale entry for this weight before checking headroom / allocating the new cast.
         _fp32_weight_cast_cache.put(weight, (), None)
         if _has_bf16_cache_headroom(weight, out_dtype):
+            _ensure_steps_evict_fp32_casts()
             with torch.no_grad():
                 casted = weight.to(out_dtype)
             _fp32_weight_cast_cache.put(weight, fingerprint, casted)
@@ -170,7 +188,6 @@ class _FP32WeightGroupedMMFunction(Function):
     def backward(ctx, grad_output: torch.Tensor):
         mat_a, saved_w, offs = ctx.saved_tensors
         weight_param = ctx.weight_param
-        ctx.weight_param = None
         needs_a = ctx.needs_input_grad[0]
         needs_b = ctx.needs_input_grad[1]
 

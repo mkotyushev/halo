@@ -124,14 +124,13 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             and self.n_group == 1
             and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
         ):
-            with torch.inference_mode(False), torch.enable_grad():
-                warm_moe_router_kernels(
-                    self.num_experts,
-                    top_k,
-                    score_kind=self._SCORE_KIND,
-                    norm_topk_prob=self.norm_topk_prob,
-                    device=device,
-                )
+            warm_moe_router_kernels(
+                self.num_experts,
+                top_k,
+                score_kind=self._SCORE_KIND,
+                norm_topk_prob=self.norm_topk_prob,
+                device=device,
+            )
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones."""

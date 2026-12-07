@@ -337,6 +337,7 @@ class EPExpertComputeMixin:
                 and weight.requires_grad
                 and not self._warming_expert_gemm
                 and not getattr(weight, "_post_accumulate_grad_hooks", None)
+                and not getattr(weight, "_backward_hooks", None)
             )
             return fp32_weight_grouped_mm(
                 x,

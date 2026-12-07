@@ -112,8 +112,10 @@ def accumulate_bincount(
 
 
 def warm_histogram_kernels(num_experts: int, device: torch.device) -> None:
-    """Precompile the CUDA load-counter histogram kernel before the first EP dispatch."""
+    """Precompile the CUDA load-counter histogram kernels (unweighted and weighted) before the first EP dispatch."""
     if device.type != "cuda" or num_experts <= 0:
         return
     counter = torch.zeros(num_experts, dtype=torch.float32, device=device)
-    _triton_accumulate_into(counter, torch.zeros((1,), dtype=torch.long, device=device), num_experts, None)
+    idx = torch.zeros((1,), dtype=torch.long, device=device)
+    _triton_accumulate_into(counter, idx, num_experts, None)
+    _triton_accumulate_into(counter, idx, num_experts, torch.ones((1,), dtype=torch.float32, device=device))

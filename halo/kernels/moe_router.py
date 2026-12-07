@@ -191,7 +191,9 @@ class _FusedMoERouter(torch.autograd.Function):
         indices = torch.empty((n_tokens, top_k), dtype=torch.long, device=device)
         weights = torch.empty((n_tokens, top_k), dtype=torch.float32, device=device)
         unscaled = torch.empty((n_tokens, top_k), dtype=torch.float32, device=device)
-        denom = torch.empty((n_tokens,), dtype=torch.float32, device=device) if norm_topk_prob else weights
+        # Never alias returned ``weights`` in ``save_for_backward``: in-place mutation of ``weights`` when
+        # ``norm_topk_prob=False`` would trip PyTorch's saved-tensor version check in backward.
+        denom = torch.empty((n_tokens,), dtype=torch.float32, device=device) if norm_topk_prob else unscaled
 
         e_pad = max(2, triton.next_power_of_2(num_experts))
         k_pad = max(2, triton.next_power_of_2(top_k))
@@ -295,10 +297,13 @@ def fused_moe_router(
             f"1 <= top_k <= min(num_experts, {_MAX_FUSED_TOPK}), got shape={tuple(router_logits.shape)}, "
             f"device={router_logits.device}, top_k={top_k}."
         )
-    if bias is not None and (bias.ndim != 1 or bias.shape[0] != router_logits.shape[1]):
-        raise ValueError(
-            f"fused_moe_router expects a 1-D bias of length {router_logits.shape[1]}, got shape={tuple(bias.shape)}."
-        )
+    if bias is not None:
+        if bias.device != router_logits.device:
+            raise ValueError(f"fused_moe_router expects bias on device {router_logits.device}, got {bias.device}.")
+        if bias.ndim != 1 or bias.shape[0] != router_logits.shape[1]:
+            raise ValueError(
+                f"fused_moe_router expects a 1-D bias of length {router_logits.shape[1]}, got shape={tuple(bias.shape)}."
+            )
     if score_kind not in ("softmax", "sigmoid"):
         raise ValueError(f"fused_moe_router expects score_kind 'softmax' or 'sigmoid', got {score_kind!r}.")
     return _FusedMoERouter.apply(
@@ -327,14 +332,19 @@ def warm_moe_router_kernels(
         return
     logits = torch.zeros((_WARMUP_TOKENS, num_experts), dtype=torch.float32, device=device, requires_grad=True)
     bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
-    for b in (None, bias):
-        _, weights = fused_moe_router(
-            logits,
-            b,
-            top_k=top_k,
-            score_kind=score_kind,
-            norm_topk_prob=norm_topk_prob,
-            norm_eps=1e-20,
-            routed_scaling_factor=1.0,
-        )
-        torch.autograd.grad(weights.sum(), logits)
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+    ):
+        for b in (None, bias):
+            _, weights = fused_moe_router(
+                logits,
+                b,
+                top_k=top_k,
+                score_kind=score_kind,
+                norm_topk_prob=norm_topk_prob,
+                norm_eps=1e-20,
+                routed_scaling_factor=1.0,
+            )
+            torch.autograd.grad(weights.sum(), logits)
