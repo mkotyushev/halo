@@ -20,9 +20,13 @@ from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import is_clipping_enabled, local_grad_shards
 
 logger = logging.getLogger(__name__)
+
+# Multi-tensor ``_foreach_mul_`` eliminates launch overhead on small tensors (LoRA adapters, biases), while
+# single-tensor CUDA ``div_`` achieves higher HBM bandwidth on large expert banks.
+_FOREACH_SCALE_MAX_BYTES = 16 * 1024 * 1024
 
 
 def register_grad_sync_step_hook(
@@ -177,11 +181,18 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # tokens, so the experts take only the divide, with no collective. ``_foreach_mul_`` by the reciprocal
+            # matches per-tensor CUDA ``div_`` rounding bit for bit and collapses launches on small tensors, while
+            # large expert banks keep per-tensor ``div_`` for peak vectorized HBM bandwidth.
+            if expert_divisor != 1:
+                expert_grads = local_grad_shards(expert_params)
+                if expert_grads:
+                    small = [g for g in expert_grads if g.numel() * g.element_size() < _FOREACH_SCALE_MAX_BYTES]
+                    large = [g for g in expert_grads if g.numel() * g.element_size() >= _FOREACH_SCALE_MAX_BYTES]
+                    if small:
+                        torch._foreach_mul_(small, 1.0 / expert_divisor)
+                    for grad in large:
+                        grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
