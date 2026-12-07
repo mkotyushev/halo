@@ -249,5 +249,43 @@ def test_ep_layer_preserves_weight_backward_hooks_under_fp32_experts():
     assert fired == [tuple(layer.gate_up_proj.shape)]
 
 
+def test_headroom_gate_uses_cached_total_memory_without_mem_get_info(monkeypatch):
+    """``_has_bf16_cache_headroom`` caches ``total_memory`` per device and avoids ``torch.cuda.mem_get_info``."""
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda", 0)
+
+        def numel(self) -> int:
+            return 512 * 1024 * 1024  # 1 GiB in bf16
+
+    class _FakeProps:
+        total_memory = 80 * 1024**3
+
+    props_calls = 0
+
+    def _fake_props(idx: int):
+        nonlocal props_calls
+        props_calls += 1
+        assert idx == 0
+        return _FakeProps()
+
+    def _forbid_mem_get_info(*_args, **_kwargs):
+        raise AssertionError("torch.cuda.mem_get_info must not be called on the hot path")
+
+    monkeypatch.setattr(grouped_mm_mod, "_device_total_memory_bytes", {})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_props)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", _forbid_mem_get_info)
+
+    w = _FakeCudaTensor()
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 50 * 1024**3)
+    assert grouped_mm_mod._has_bf16_cache_headroom(w, torch.bfloat16) is True
+
+    # 80 - 60 = 20 GiB left, need 20 GiB + 1 GiB -> False, and total_memory stays cached (1 props call total).
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 60 * 1024**3)
+    assert grouped_mm_mod._has_bf16_cache_headroom(w, torch.bfloat16) is False
+    assert props_calls == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -20,14 +20,16 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
 
-# Minimum free CUDA memory (device free + caching-allocator free) kept in reserve before caching a bf16 expert bank.
-_BF16_CACHE_HEADROOM_BYTES = 16 * 1024 * 1024 * 1024
+# Minimum device capacity kept beyond PyTorch's allocated memory before caching a bf16 expert bank (~20 GiB covers
+# CUDA context, NCCL/DeepEP buffers, and activation headroom without taking a per-bank cudaMemGetInfo driver lock).
+_BF16_CACHE_HEADROOM_BYTES = 20 * 1024 * 1024 * 1024
 _CAST_ADD_BLOCK_SIZE = 4096
 
 # Per-step bf16 cast cache for plain FP32 expert weights; invalidated automatically on optimizer step via ``_version``
 # and evicted in a pre-step hook so cached bf16 banks are freed before AdamW allocates optimizer states on step 1.
 _fp32_weight_cast_cache = WeightVersionCache()
 _fp32_cache_eviction_registered = False
+_device_total_memory_bytes: dict[int, int] = {}
 
 
 def _evict_stepped_fp32_casts(optimizer: torch.optim.Optimizer, args, kwargs) -> None:
@@ -53,14 +55,24 @@ def _bf16_add_into_fp32_kernel(dst_fp32_ptr, src_bf16_ptr, n_elems, BLOCK_SIZE: 
     tl.store(dst_fp32_ptr + offs, dst + src, mask=mask)
 
 
+def _total_device_memory(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _device_total_memory_bytes.get(idx)
+    if total is None:
+        total = torch.cuda.get_device_properties(idx).total_memory
+        _device_total_memory_bytes[idx] = total
+    return total
+
+
 def _has_bf16_cache_headroom(weight: torch.Tensor, out_dtype: torch.dtype) -> bool:
-    """Whether caching ``weight.to(out_dtype)`` leaves at least :data:`_BF16_CACHE_HEADROOM_BYTES` free on CUDA."""
+    """Whether caching ``weight.to(out_dtype)`` leaves at least :data:`_BF16_CACHE_HEADROOM_BYTES` of device capacity
+    beyond PyTorch's allocated memory, without calling ``torch.cuda.mem_get_info``."""
     if not weight.is_cuda:
         return True
-    free_device, _ = torch.cuda.mem_get_info(weight.device)
-    allocator_free = torch.cuda.memory_reserved(weight.device) - torch.cuda.memory_allocated(weight.device)
     needed = weight.numel() * out_dtype.itemsize
-    return free_device + allocator_free >= _BF16_CACHE_HEADROOM_BYTES + needed
+    return _total_device_memory(weight.device) - torch.cuda.memory_allocated(weight.device) >= (
+        _BF16_CACHE_HEADROOM_BYTES + needed
+    )
 
 
 def _resolve_cast_weight(
