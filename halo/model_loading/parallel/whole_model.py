@@ -4,12 +4,16 @@ FP32-master restore, the trainer-constructor load, and the kernel warm-up every 
 from __future__ import annotations
 
 import gc
+import logging
+from collections import Counter
 from collections.abc import Callable
 from functools import partial
 
 import torch
+import torch.distributed as dist
 from transformers import PretrainedConfig, PreTrainedModel
 
+from halo.checkpoint.reading import has_whole_model_weight_file
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
@@ -19,9 +23,19 @@ from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan, stranded_on_meta
+from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
+from halo.model_loading.parallel.expert_fuser import ExpertFuser
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
 from halo.model_loading.parallel.keyed_init import build_keyed_model
+from halo.model_loading.parallel.lazy_load import load_planned_weights
+from halo.model_loading.parallel.lazy_plan import (
+    ExpertKeyLayout,
+    is_lazy_loadable,
+    is_native_static_fp8_checkpoint,
+    lazy_load_prologue,
+)
 from halo.model_loading.parallel.model_source import ModelSource, resolve_model_source
 from halo.models.attention.backend_setup import warm_fa4_kernels
 from halo.models.attention.inkling2_relative_flex import warm_inkling2_relative_flex_kernels
@@ -30,12 +44,24 @@ from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
 from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.introspection.config_access import set_config_field_run_scoped
-from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
+from halo.models.moe.config_fields import resolve_expert_count
+from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit, reject_across_ranks
 from halo.runtime.load_coordination import joined_node_load
-from halo.runtime.ranks import get_global_world_size
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_global_world_size,
+    get_local_rank,
+    is_global_main_process,
+    is_multi_rank_run,
+)
+
+logger = logging.getLogger(__name__)
 
 # ``from_pretrained`` arguments that also name a config field: the load reads them itself, never off the config.
 _LOAD_ARGUMENTS_NAMING_CONFIG_FIELDS = frozenset({"dtype", "torch_dtype", "quantization_config"})
+# Arguments handled directly by the lazy whole-model loader rather than forwarded to ``instantiate_on_meta``.
+_LAZY_META_EXCLUDED_KWARGS = frozenset({"config", "dtype", "trust_remote_code", "device_map", "quantization_config"})
 
 
 def cast_loaded_parameters(model: torch.nn.Module, dtype, *, keep_fp32: bool, ep_wrapped: bool) -> None:
@@ -56,6 +82,136 @@ def move_model_to_local_device(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
+def _resolve_lazy_whole_device(*, place_on_device: bool, device_map) -> tuple[str, bool]:
+    """Target device for a lazy whole-model load and whether it lands on CUDA."""
+    if torch.cuda.is_available() and (place_on_device or device_map != "cpu"):
+        return f"cuda:{get_local_rank()}", True
+    return "cpu", False
+
+
+def _uses_nccl_multi_rank(targets_cuda: bool) -> bool:
+    """Whether this load runs across multiple CUDA ranks under NCCL (where intra-node broadcast applies)."""
+    return targets_cuda and is_multi_rank_run() and dist.get_backend().lower() == dist.Backend.NCCL
+
+
+def _should_load_whole_model_lazy(
+    source: ModelSource,
+    pc: ParallelismConfig,
+    from_pretrained_kwargs: dict,
+    *,
+    before_move: Callable[[torch.nn.Module], torch.nn.Module] | None,
+    place_on_device: bool,
+) -> tuple[bool, str]:
+    """COLLECTIVE when fast-outs pass: whether ``load_whole_model`` streams through the lazy safetensors loader and its
+    target device. Activates for native static-FP8 checkpoints (on 1+ GPUs or CPU) and for multi-rank NCCL CUDA loads
+    (enabling intra-node sharded reads + NVLink broadcast). Rank 0 decides after the rank-uniform fast-outs."""
+    if (
+        source.random_init_seed is not None
+        or before_move is not None
+        or from_pretrained_kwargs.get("quantization_config") is not None
+        or getattr(pc, "frozen_quantized_experts", False)
+        or not getattr(pc, "ep_lazy_loading", True)
+        or "config" not in from_pretrained_kwargs
+    ):
+        return False, "cpu"
+    device, targets_cuda = _resolve_lazy_whole_device(
+        place_on_device=place_on_device,
+        device_map=from_pretrained_kwargs.get("device_map"),
+    )
+    decision = False
+    if is_global_main_process():
+        nccl_broadcast = _uses_nccl_multi_rank(targets_cuda)
+        has_st = has_whole_model_weight_file(source.local_dir, safetensors_only=True)
+        lazy_ok = has_st and is_lazy_loadable(source.local_dir)
+        static_fp8 = lazy_ok and is_native_static_fp8_checkpoint(source.local_dir)
+        decision = lazy_ok and (static_fp8 or nccl_broadcast)
+    return broadcast_from_rank0(decision), device
+
+
+def _move_materialized_buffers_to_device(model: torch.nn.Module, device: str) -> None:
+    """Move non-meta buffers materialized on CPU by the config-only meta shell (e.g. RoPE ``inv_freq``) onto
+    ``device`` before finalization so buffer repairs and the first forward run on the loaded device."""
+    target = torch.device(device)
+    for module in model.modules():
+        for name, buf in list(module._buffers.items()):
+            if buf is not None and not buf.is_meta and buf.device != target:
+                module._buffers[name] = buf.to(target)
+
+
+def _load_whole_model_lazy(
+    model_class,
+    source: ModelSource,
+    pc: ParallelismConfig,
+    *,
+    load_phase: str,
+    ep_config: EPConfig | None,
+    preserve_checkpoint_precision: bool,
+    device: str,
+    from_pretrained_kwargs: dict,
+) -> torch.nn.Module:
+    """COLLECTIVE: load a whole safetensors checkpoint via the lazy planner, sharding replicated reads across the
+    NVLink broadcast group when running under multi-rank NCCL and decoding native static FP8 on the fly."""
+    rank = get_global_rank()
+    config = from_pretrained_kwargs["config"]
+    dtype = from_pretrained_kwargs.get("dtype")
+    trust_remote_code = from_pretrained_kwargs.get("trust_remote_code", True)
+    meta_kwargs = {k: v for k, v in from_pretrained_kwargs.items() if k not in _LAZY_META_EXCLUDED_KWARGS}
+    if is_global_main_process():
+        logger.info(f"[Rank 0] Using lazy safetensors whole-model loader for {load_phase} from {source.local_dir}")
+
+    base = lazy_load_prologue(
+        source.local_dir,
+        config,
+        None,
+        dtype=dtype,
+        meta_init_phase="whole_lazy_meta_init",
+        build_meta_shell=lambda _config_only: instantiate_on_meta(
+            source.local_dir,
+            model_class,
+            config,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            config_only=True,
+            **meta_kwargs,
+        ),
+    )
+
+    fuser = None
+    if base.expert_layout == ExpertKeyLayout.PER_EXPERT:
+        num_experts = resolve_expert_count(config)
+        if num_experts:
+            fuser = ExpertFuser(0, num_experts)
+
+    def report(plans: list[WeightPlan], fused_keys: set[str]) -> None:
+        counts = Counter(plan.action for plan in plans)
+        logger.info(
+            f"[Rank {rank}] {load_phase}: {counts[WeightAction.REPLICATE]} replicated, "
+            f"{counts[WeightAction.IGNORE]} ignored, {len(fused_keys)} fused"
+        )
+
+    load_planned_weights(
+        base,
+        base.plans,
+        model_path=source.local_dir,
+        ep_config=ep_config,
+        keep_fp32_params=pc.fp32_non_ep_params,
+        preserve_checkpoint_precision=preserve_checkpoint_precision,
+        what=f"{load_phase} from {source.name}",
+        label=f"{load_phase} (rank {rank})",
+        report=report,
+        fuser=fuser,
+        broadcast_replicated=True,
+        device=device,
+    )
+    _move_materialized_buffers_to_device(base.model, device)
+    finalize_loaded_model(base.model, weights_dir=source.local_dir)
+    reject_across_ranks(
+        stranded_on_meta(base.model, f"{load_phase} (rank {rank})"),
+        f"{load_phase} from {source.name}",
+    )
+    return base.model
+
+
 def load_whole_model(
     model_class,
     source: ModelSource,
@@ -68,10 +224,25 @@ def load_whole_model(
     before_move: Callable[[torch.nn.Module], torch.nn.Module] | None = None,
     **from_pretrained_kwargs,
 ) -> torch.nn.Module:
-    """COLLECTIVE: ``from_pretrained`` a node's ranks at a time, cast to the run dtype with fp32 masters restored, on
+    """COLLECTIVE: stream a whole safetensors checkpoint lazily (for native static-FP8 releases or multi-rank NCCL
+    broadcast) or ``from_pretrained`` a node's ranks at a time, cast to the run dtype with fp32 masters restored, on
     CPU unless ``device_map`` is named. A failed restore raises on every rank only after all leave the node-serialized
     region, where a world collective would wait on queued ranks. A ``source`` with a ``random_init_seed`` is built
     from the config and drawn on CPU instead (:func:`build_keyed_model`), with nothing to read or restore."""
+    use_lazy, lazy_device = _should_load_whole_model_lazy(
+        source, pc, from_pretrained_kwargs, before_move=before_move, place_on_device=place_on_device
+    )
+    if use_lazy:
+        return _load_whole_model_lazy(
+            model_class,
+            source,
+            pc,
+            load_phase=load_phase,
+            ep_config=ep_config,
+            preserve_checkpoint_precision=preserve_checkpoint_precision,
+            device=lazy_device,
+            from_pretrained_kwargs=from_pretrained_kwargs,
+        )
     random_init = source.random_init_seed is not None
     from_pretrained_kwargs.setdefault("device_map", "cpu")
     precision_guard = DeferredRankFailure(f"FP32-master checkpoint load from {source.name}")
