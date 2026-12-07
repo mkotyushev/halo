@@ -49,7 +49,8 @@ def test_canonical_row_builders_match_eval_schemas():
     ref_row = build_referring_row(img, "the blue shirt on left", (10, 20, 200, 300), source="refcoco_train")
     assert ref_row["task_type"] == "grounding"
     assert json.loads(ref_row["answer"]) == [10, 20, 200, 300]
-    assert "Locate the region described as" in ref_row["messages"][1]["content"]
+    ref_text = " ".join(p.get("text") or "" for p in ref_row["messages"][1]["content"])
+    assert "Locate the region described as" in ref_text
 
     det_row = build_single_class_det_row(
         img, "Chair", [(300, 200, 400, 350), (50, 100, 150, 250)], source="coco_train_single_det"
@@ -57,7 +58,8 @@ def test_canonical_row_builders_match_eval_schemas():
     assert det_row["task_type"] == "detection"
     # Sorted by (y1, x1)
     assert json.loads(det_row["answer"]) == [[50, 100, 150, 250], [300, 200, 400, 350]]
-    assert 'Detect every "chair" in the image.' in det_row["messages"][1]["content"]
+    det_text = " ".join(p.get("text") or "" for p in det_row["messages"][1]["content"])
+    assert 'Detect every "chair" in the image.' in det_text
 
     abs_row = build_single_class_det_row(img, "Giraffe", [], source="coco_train_absent", task_type="abstention")
     assert abs_row["task_type"] == "abstention"
