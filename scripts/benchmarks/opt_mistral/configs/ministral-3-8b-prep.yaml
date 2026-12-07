@@ -1,0 +1,11 @@
+# FineWeb-Edu packed raw-text preparation config for Stage-1 CPU ablation (data-processing & tokenization).
+input: ${REF_DATA}
+output: ${REF_OUTPUT_DIR}/prepared
+model_name_or_path: ${REF_MODEL_DIR}
+mode: text
+text_field: text
+append_eos: true
+pack_sequences: true
+packing_strategy: bfd
+max_length: 4096
+tokenizer_backend: hf

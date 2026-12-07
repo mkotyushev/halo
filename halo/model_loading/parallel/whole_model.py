@@ -84,7 +84,10 @@ def move_model_to_local_device(model: torch.nn.Module) -> torch.nn.Module:
 
 def _resolve_lazy_whole_device(*, place_on_device: bool, device_map) -> tuple[str, bool]:
     """Target device for a lazy whole-model load and whether it lands on CUDA."""
-    if torch.cuda.is_available() and (place_on_device or device_map != "cpu"):
+    explicit_non_cpu = device_map not in (None, "cpu") and not (
+        isinstance(device_map, dict) and bool(device_map) and set(device_map.values()) == {"cpu"}
+    )
+    if torch.cuda.is_available() and (place_on_device or explicit_non_cpu):
         return f"cuda:{get_local_rank()}", True
     return "cpu", False
 
