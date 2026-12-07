@@ -1,13 +1,15 @@
-"""Gradient sync for EP MoE layers: post-accumulate hooks on the FSDP-ignored router and replicated params. Expert
-grads take no hook; their divide and cross-replica sum run once per optimizer step in the trainer's post-backward
-sweep, which every rank enters."""
+"""Gradient sync for EP MoE layers: post-accumulate hooks on the FSDP-ignored router and replicated params, coalescing
+a layer's same-dtype shared-expert parameters into one flat ``all_reduce``. Expert grads take no hook; their divide
+and cross-replica sum run once per optimizer step in the trainer's post-backward sweep, which every rank enters."""
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -31,10 +33,56 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
     return router_grad_hook
 
 
+def build_coalesced_dp_average_grad_hook(
+    ep_config: EPConfig, params: list[nn.Parameter]
+) -> Callable[[torch.Tensor], None]:
+    """Coalesced hook for same-dtype parameters of one shared-expert module: buffers ready params until every
+    currently trainable member of the bucket has accumulated its gradient, then runs one flat ``all_reduce(SUM)``
+    divided by ``stage_world_size`` on the same stream."""
+    divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
+    bucket_params = tuple(params)
+    bucket_ids = frozenset(id(p) for p in bucket_params)
+    ready: set[int] = set()
+
+    def coalesced_grad_hook(param: torch.Tensor) -> None:
+        if param.grad is None or not should_sync_gradients():
+            return
+        pid = id(param)
+        if pid not in bucket_ids:
+            reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            return
+        expected = [p for p in bucket_params if p.requires_grad]
+        if len(expected) <= 1:
+            ready.clear()
+            reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            return
+        ready.add(pid)
+        expected_ids = {id(p) for p in expected}
+        if not expected_ids.issubset(ready):
+            return
+        ready.clear()
+        grads = [p.grad for p in expected]
+        if any(g is None for g in grads):
+            for grad in grads:
+                if grad is not None:
+                    reduce_grad(grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            return
+        flat = torch.cat([g.reshape(-1) for g in grads])
+        reduce_grad(flat, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+        offset = 0
+        for grad in grads:
+            n = grad.numel()
+            grad.copy_(flat[offset : offset + n].view_as(grad))
+            offset += n
+
+    return coalesced_grad_hook
+
+
 class EPGradSyncMixin:
     """The layer's grad-sync hooks, mixed into :class:`EPMoELayerBase`."""
 
     ep_config: EPConfig
+    _shared_expert_attr: str
     _grad_sync_hooks: list
 
     def reattach_dp_average_grad_hooks(self) -> int:
@@ -62,7 +110,28 @@ class EPGradSyncMixin:
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
+        shared_mod = getattr(self, getattr(self, "_shared_expert_attr", "shared_experts"), None)
+        shared_ids = {id(p) for p in shared_mod.parameters()} if isinstance(shared_mod, nn.Module) else set()
+
+        # Coalesce only same-dtype/same-device params inside the shared-expert module, which always execute together
+        # on the same stream (main or HALO_EP_SHARED_OVERLAP side stream).
+        shared_buckets: dict[tuple[torch.dtype, torch.device], list[nn.Parameter]] = defaultdict(list)
+        single_params: list[nn.Parameter] = []
         for param in trainable:
+            if id(param) in shared_ids:
+                shared_buckets[(param.dtype, param.device)].append(param)
+            else:
+                single_params.append(param)
+
+        for bucket in shared_buckets.values():
+            if len(bucket) >= 2:
+                coalesced_hook = build_coalesced_dp_average_grad_hook(self.ep_config, bucket)
+                for param in bucket:
+                    self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(coalesced_hook))
+            else:
+                single_params.extend(bucket)
+
+        for param in single_params:
             self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))
         return len(trainable)
 
