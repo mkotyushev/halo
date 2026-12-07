@@ -1194,7 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
     task_counts = dict(Counter(train_ds["task_type"]) + Counter(test_ds["task_type"]))
     source_counts = dict(Counter(train_ds["source"]) + Counter(test_ds["source"]))
     sample_audit_rows = [
-        {"task_type": train_ds[i]["task_type"], "answer": train_ds[i]["answer"]}
+        {"task_type": train_ds[i]["task_type"], "answer": train_ds[i]["answer"], "messages": train_ds[i]["messages"]}
         for i in range(0, len(train_ds), max(1, len(train_ds) // 2000))
     ]
     fmt_audit = _compute_format_and_count_audit(sample_audit_rows)
