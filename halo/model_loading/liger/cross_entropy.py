@@ -255,6 +255,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             grad_bias = torch.zeros_like(bias) if bias_needs_grad else None
             ctx.save_for_backward(grad_input, grad_weight, grad_bias, None)
             ctx.reduction = reduction
+            ctx.weight_dtype = weight.dtype
+            ctx.bias_dtype = bias.dtype if bias is not None else None
+            non_diff = tuple(t for t in (token_accuracy, predicted_tokens) if t is not None)
+            if non_diff:
+                ctx.mark_non_differentiable(*non_diff)
             return zero, token_accuracy, predicted_tokens
 
         inc_factor = triton.cdiv(vocab_size, chunk_mem_const * hidden_size)
@@ -262,14 +267,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         num_chunks = triton.cdiv(bt, chunk_size)
 
         grad_input = torch.zeros_like(_input) if input_requires_grad else None
-        weight_accum_dtype = accum_dtype or (
-            torch.float32 if weight.dtype == torch.float16 and reduction == "mean" else weight.dtype
-        )
+        weight_accum_dtype = accum_dtype or (torch.float32 if weight.dtype == torch.float16 else weight.dtype)
         grad_weight = torch.zeros_like(weight, dtype=weight_accum_dtype, device=device) if weight_needs_grad else None
         bias_accum_dtype = (
-            accum_dtype or (torch.float32 if bias.dtype == torch.float16 and reduction == "mean" else bias.dtype)
-            if bias_needs_grad
-            else None
+            accum_dtype or (torch.float32 if bias.dtype == torch.float16 else bias.dtype) if bias_needs_grad else None
         )
         grad_bias = torch.zeros_like(bias, dtype=bias_accum_dtype, device=device) if bias_needs_grad else None
 
@@ -387,7 +388,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 del grad_logits_t
 
             if grad_bias is not None:
-                torch.add(grad_bias, grad_logits_chunk.sum(dim=0), out=grad_bias)
+                torch.add(grad_bias, grad_logits_chunk.sum(dim=0, dtype=grad_bias.dtype), out=grad_bias)
 
             del grad_logits_chunk, input_chunk, target_chunk
 
@@ -410,11 +411,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         else:
             token_accuracy = None
 
-        if grad_weight is not None and grad_weight.dtype != weight.dtype:
-            grad_weight = grad_weight.to(weight.dtype)
-        if grad_bias is not None and grad_bias.dtype != bias.dtype:
-            grad_bias = grad_bias.to(bias.dtype)
-
         ctx.save_for_backward(
             grad_input.detach() if grad_input is not None else None,
             grad_weight.detach() if grad_weight is not None else None,
@@ -422,6 +418,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             n_valid if reduction == "mean" else None,
         )
         ctx.reduction = reduction
+        ctx.weight_dtype = weight.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        non_diff = tuple(t for t in (token_accuracy, predicted_tokens_1d) if t is not None)
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
         return loss, token_accuracy, predicted_tokens_1d
 
     @staticmethod
@@ -444,6 +445,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         grad_input = _scale_grad_in_place(grad_input, scale)
         grad_weight = _scale_grad_in_place(grad_weight, scale)
         grad_bias = _scale_grad_in_place(grad_bias, scale)
+        if grad_weight is not None and grad_weight.dtype != ctx.weight_dtype:
+            grad_weight = grad_weight.to(ctx.weight_dtype)
+        if grad_bias is not None and ctx.bias_dtype is not None and grad_bias.dtype != ctx.bias_dtype:
+            grad_bias = grad_bias.to(ctx.bias_dtype)
         return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None
 
 

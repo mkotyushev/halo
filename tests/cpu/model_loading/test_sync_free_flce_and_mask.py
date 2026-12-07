@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from halo.data.collators.padded import UNPADDED_ATTENTION_MASK_KEY, UnpaddedMaskCollator
-from halo.model_loading.liger.cross_entropy import _can_use_sync_free_flce
+from halo.model_loading.liger.cross_entropy import _can_use_sync_free_flce, _SyncFreeFusedLinearCrossEntropy
 from halo.trainers.metrics.token_metrics import count_attended_tokens
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer, _record_loss_metrics
@@ -152,6 +152,18 @@ def test_sft_compute_loss_omits_tagged_unpadded_mask_only_when_safe(
     assert ("attention_mask" not in seen_forward_keys[0]) is expect_mask_omitted
     # Original inputs dict retains attention_mask for any caller inspecting it after compute_loss.
     assert "attention_mask" in inputs
+
+
+def test_sync_free_flce_marks_aux_outputs_non_differentiable():
+    x = torch.zeros((0, 8), dtype=torch.float32, requires_grad=True)
+    w = torch.zeros((16, 8), dtype=torch.float32, requires_grad=True)
+    y = torch.zeros((0,), dtype=torch.long)
+    loss, token_acc, pred_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
+        x, w, y, None, -100, "mean", None, None, True, True, 1
+    )
+    assert loss.requires_grad is True
+    assert token_acc is not None and token_acc.requires_grad is False and token_acc.grad_fn is None
+    assert pred_tokens is not None and pred_tokens.requires_grad is False and pred_tokens.grad_fn is None
 
 
 if __name__ == "__main__":
