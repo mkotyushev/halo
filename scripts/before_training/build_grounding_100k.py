@@ -1079,7 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
     tmp_cache.mkdir(parents=True, exist_ok=True)
 
     eval_index = EvalDedupIndex.load(args.eval_dedup_index)
-    logger.info("Loaded eval dedup index from %s (%d entries).", args.eval_dedup_index, len(eval_index.sha256_to_tasks))
+    logger.info("Loaded eval dedup index from %s (%d sha256 entries).", args.eval_dedup_index, len(eval_index.sha256s))
 
     seen_shas: set[str] = set()
     stage_names: list[str] = []
