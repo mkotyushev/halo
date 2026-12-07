@@ -1,0 +1,65 @@
+# SFT — Ministral 3 8B clean stock-Halo LoRA grounding & spatial post-training.
+# Trains standard PEFT LoRA via stock `scripts/training/sft.py` with zero auxiliary heads or donor merges,
+# keeping base general capabilities intact while teaching structured bbox grounding, counting, and abstention.
+# Switch `lora_target_modules` between `all-linear` (ViT + Projector + LM linear projections, excluding lm_head)
+# and the LM-only regex in `ministral3-14b-ultrachat-lora.yaml` to ablate vision-tower adaptation.
+# Launch: torchrun --nproc_per_node=1 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+attn_implementation: flash_attention_2
+use_liger_kernel: false               # Override with --use_liger_kernel=true when ministral3 Liger spec is active
+
+# --- Dataset ---
+dataset:
+  - /srv/bulk/ai/halo-data/scale_20k_v3_slice5k/hf_dataset
+conversation_field: messages
+images_field: images
+remove_unused_columns: false
+
+# --- LoRA ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target_modules: all-linear
+
+# --- Training ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 4        # effective batch = 16
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+weight_decay: 0.01
+max_grad_norm: 1.0
+bf16: true
+seed: 42
+
+# --- Sequence Length & Packing ---
+max_length: 4096
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-ministral3-8b-grounding-lora
+eval_strategy: steps
+eval_steps: 100
+save_strategy: steps
+save_steps: 100
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 5
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- Tokens & chat template ---
+assistant_message_template: "[/INST]"
