@@ -710,11 +710,11 @@ def run_stage_openimages(
                 gkeys.append(gkey)
                 counts["single_det"] += 1
 
-        # 3c. Rotated dense detection (90/270 deg for rf_odv2_local_rot35 robustness)
+        # 3c. Rotated dense detection (±15..35 deg + 90/270 deg for rf_odv2_local_rot35 robustness)
         if counts["rot_det"] < target_rot_det and 3 <= len(all_labeled) <= 45 and rng.random() < 0.25:
-            rot_res = build_rotated_dense_scene(raw_img, all_labeled, rng)
-            if rot_res is not None:
-                r_img, r_boxes = rot_res
+            angle = rng.choice((-35.0, -25.0, -15.0, 15.0, 25.0, 35.0, 90.0, 270.0))
+            r_img, r_boxes = build_rotated_dense_scene(raw_img, all_labeled, angle)
+            if r_boxes:
                 r_clean, _ = _image_is_clean(r_img, eval_index, phash_threshold, audit)
                 if r_clean and 2 <= len(r_boxes) <= 45:
                     r_present = sorted({lbl for lbl, _ in r_boxes})
