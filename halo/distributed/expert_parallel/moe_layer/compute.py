@@ -13,6 +13,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.histogram import warm_histogram_kernels
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
@@ -33,6 +34,7 @@ class EPExpertComputeMixin:
 
     ep_config: EPConfig
     ep_size: int
+    num_experts: int
     experts_per_rank: int
     expert_start: int
     expert_end: int
@@ -172,6 +174,7 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                warm_histogram_kernels(self.num_experts, device)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -301,10 +304,15 @@ class EPExpertComputeMixin:
         out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
         if self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs:
             # Adapters stay bf16 under lowp: block-scaling along rank r is unrepresentable (r < block size).
-            lora_a = getattr(self, f"{weight_attr}_lora_A").to(out_dtype)
-            lora_b = getattr(self, f"{weight_attr}_lora_B").to(out_dtype)
+            lora_a = getattr(self, f"{weight_attr}_lora_A")
+            lora_b = getattr(self, f"{weight_attr}_lora_B")
+            if lora_a.dtype != out_dtype:
+                lora_a = lora_a.to(out_dtype)
+            if lora_b.dtype != out_dtype:
+                lora_b = lora_b.to(out_dtype)
             hidden = self._grouped_mm(self.expert_lora_dropout(x), lora_a, offs=offs, lowp=False)
-            out = out + self.expert_lora_scaling * self._grouped_mm(hidden, lora_b, offs=offs, lowp=False)
+            delta = self._grouped_mm(hidden, lora_b, offs=offs, lowp=False)
+            out = out + (delta if self.expert_lora_scaling == 1.0 else self.expert_lora_scaling * delta)
         return out
 
     def _expert_base_proj(

@@ -153,9 +153,8 @@ class EPRoutingMixin:
             _, indices = torch.topk(probs.detach() + bias, self.top_k, dim=-1)
         return self._apply_routing_replay(indices)
 
-    def _selection_scores(self, scores: torch.Tensor) -> torch.Tensor:
-        """``scores`` plus the declared native correction slot, then the transient balancing bias, as a
-        served copy applies them; ``scores`` itself when neither applies. Gate weights stay unbiased."""
+    def _resolve_selection_bias(self, ref: torch.Tensor) -> torch.Tensor | None:
+        """Combined native correction slot and transient balancing bias for selection, or None when neither applies."""
         target = self._native_balancing_target()
         if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
             raise AttributeError(
@@ -165,12 +164,17 @@ class EPRoutingMixin:
                 f"silently drop the pretrained correction bias. Fix the declaration, or override "
                 f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
             )
-        if target is not None:
-            scores = scores + getattr(*target)
-        bias = self._transient_balancing_bias(scores)
-        if bias is not None:
-            scores = scores + bias
-        return scores
+        native = getattr(*target) if target is not None else None
+        transient = self._transient_balancing_bias(ref)
+        if native is not None and transient is not None:
+            return native.to(ref.dtype) + transient.to(ref.dtype)
+        return native if native is not None else transient
+
+    def _selection_scores(self, scores: torch.Tensor) -> torch.Tensor:
+        """``scores`` plus the declared native correction slot, then the transient balancing bias, as a
+        served copy applies them; ``scores`` itself when neither applies. Gate weights stay unbiased."""
+        bias = self._resolve_selection_bias(scores)
+        return scores if bias is None else scores + bias
 
     def _apply_routing_replay(self, topk_indices: torch.Tensor) -> torch.Tensor:
         """``topk_indices`` with the armed routing-replay mask's rows swapped in (-1 keeps a token's natural
