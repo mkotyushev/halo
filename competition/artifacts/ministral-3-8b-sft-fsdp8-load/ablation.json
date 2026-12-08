@@ -1,0 +1,97 @@
+{
+  "base_commit": "70cd62be9e925056afac9b8fa005bb72573079f8",
+  "results": {
+    "load": {
+      "base": {
+        "bf16": {
+          "eager": {
+            "cross_rank_identical": true,
+            "digest": "20a7c82104832dc12b7ddabdf3bd0a99fc96eba5196fa1529b6a8dab0c34145d",
+            "median_s": 7.6942,
+            "peak_mem_allocated_gib": 16.682,
+            "peak_mem_reserved_gib": 16.711,
+            "quantization_config_stripped": true,
+            "repeats_s": [
+              7.8459,
+              7.6942,
+              7.6468
+            ],
+            "warm_up_s": 70.3088
+          }
+        },
+        "gpu": "NVIDIA B200",
+        "model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+        "revision": "fb3313d27dd71163eb24636a1845883489b542f2",
+        "world_size": 8
+      },
+      "fp8_model": {
+        "id": "mistralai/Ministral-3-8B-Instruct-2512",
+        "revision": "d2ff65a33fc5f72d77a65a2bc366feefd44ca320"
+      },
+      "head": {
+        "bf16": {
+          "bitwise_match_vs_eager": true,
+          "eager": {
+            "cross_rank_identical": true,
+            "digest": "20a7c82104832dc12b7ddabdf3bd0a99fc96eba5196fa1529b6a8dab0c34145d",
+            "median_s": 7.208,
+            "peak_mem_allocated_gib": 16.682,
+            "peak_mem_reserved_gib": 16.711,
+            "quantization_config_stripped": true,
+            "repeats_s": [
+              7.4801,
+              7.208,
+              7.1332
+            ],
+            "warm_up_s": 9.4352
+          },
+          "lazy": {
+            "cross_rank_identical": true,
+            "digest": "20a7c82104832dc12b7ddabdf3bd0a99fc96eba5196fa1529b6a8dab0c34145d",
+            "median_s": 2.3613,
+            "peak_mem_allocated_gib": 16.734,
+            "peak_mem_reserved_gib": 16.807,
+            "quantization_config_stripped": true,
+            "repeats_s": [
+              2.3613,
+              2.4258,
+              2.3381
+            ],
+            "warm_up_s": 2.3331
+          },
+          "speedup_x": 3.053
+        },
+        "gpu": "NVIDIA B200",
+        "model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+        "revision": "fb3313d27dd71163eb24636a1845883489b542f2",
+        "static_fp8": {
+          "cross_rank_identical": true,
+          "digest": "91e40a33eace77dd5fd2e94146468701a5682e0bd5d591acfa0ee0f8d8498ffe",
+          "median_s": 2.4202,
+          "model": "mistralai/Ministral-3-8B-Instruct-2512",
+          "peak_mem_allocated_gib": 16.734,
+          "peak_mem_reserved_gib": 17.451,
+          "quantization_config_stripped": true,
+          "repeats_s": [
+            2.4187,
+            2.4202,
+            2.5138
+          ],
+          "revision": "d2ff65a33fc5f72d77a65a2bc366feefd44ca320",
+          "warm_up_s": 2.6311
+        },
+        "world_size": 8
+      },
+      "model": {
+        "id": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+        "revision": "fb3313d27dd71163eb24636a1845883489b542f2"
+      },
+      "nproc": 8
+    }
+  },
+  "row": "ministral-3-8b-sft-fsdp8",
+  "schema": "opt-mistral-ablation-v1",
+  "stages": [
+    "load"
+  ]
+}
