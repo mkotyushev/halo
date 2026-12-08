@@ -148,7 +148,7 @@ def detect_model_thinking_family(model_id: str, *, chat_template: str = "") -> s
         if "reasoning" in low or "[THINK]" in chat_template:
             return "mistral_reasoning"
         return "non_thinking"
-    if "gemma-4" in low or "gemma4" in low or "<|channel>thought" in chat_template:
+    if "gemma-4" in low or "gemma4" in low or "nemotron-3.5-bolt" in low or "<|channel>thought" in chat_template:
         return "gemma4"
     if "inkling-2" in low or "inkling2" in low or "Thinking effort level:" in chat_template:
         return "inkling2"

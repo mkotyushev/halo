@@ -25,6 +25,7 @@ Stages (target ~100,000 total rows across 5 strictly public HuggingFace open sou
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -38,7 +39,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from datasets import Dataset, DatasetDict, Features, Sequence, Value, concatenate_datasets, load_dataset, load_from_disk
+from datasets import (
+    Dataset,
+    DatasetDict,
+    Sequence,
+    concatenate_datasets,
+    load_dataset,
+    load_from_disk,
+)
 from datasets import Image as HFImage
 from PIL import Image
 from scipy.fft import dctn
@@ -50,6 +58,8 @@ from scripts.before_training.build_vision_dataset import (
     SCALE20K_STANDARD_SIDES,
     _compute_format_and_count_audit,
     build_box_grounded_count_row,
+    build_count_mcq_row,
+    build_dense_collage_2x2,
     build_dense_crop,
     build_disk_backed_dataset,
     build_multiclass_detection_row,
@@ -65,7 +75,6 @@ from scripts.eval.vision_dedup import (
     DEFAULT_TRAIN_SYSTEM_PROMPT,
     HALO_VLM_FEATURES,
     EvalDedupIndex,
-    compute_image_fingerprints,
     make_halo_row,
     resize_rgb_image,
 )
@@ -1172,8 +1181,497 @@ def run_stage_open_text(
     _save_stage_chunked(rows, gkeys, stage_dir, tmp_cache)
 
 
+
+# ---------------------------------------------------------------------------
+# Stage 6 (v2): Ultra-dense 2x2 collages/crops (40-140 boxes), uncapped 0..25
+#               counting + count_boxes boost (to 4k), and strict MCQ/Yes-No
+# ---------------------------------------------------------------------------
+_SCIQA_ANS_RE = re.compile(r"^\s*(?:Answer\s*:\s*)?([A-E])\.?\s*$", re.IGNORECASE)
+_AOK_OPTS_RE = re.compile(r"Options\s*:\s*(.+?)\.?\s*$", re.IGNORECASE | re.DOTALL)
+_YESNO_LEAD_RE = re.compile(r"^\s*(yes|no)(?:[.,!\s]|$)", re.IGNORECASE)
+
+
+def normalize_finevision_mcq_and_yesno_row(
+    row: dict[str, Any],
+    *,
+    want_mcq: bool,
+    want_yes: bool,
+    want_no: bool,
+) -> tuple[dict[str, Any], str | None]:
+    """Deterministically normalize ScienceQA/A-OKVQA to single-letter A-D and SpatialSense to Yes/No."""
+    src = str(row.get("source") or "")
+    msgs = row.get("messages") or []
+    if len(msgs) < 3:
+        return row, None
+
+    user_parts = msgs[1].get("content") or []
+    asst_parts = msgs[2].get("content") or []
+    user_txt = " ".join(
+        str(p.get("text") or "") for p in user_parts if isinstance(p, dict) and p.get("type") == "text"
+    ).strip()
+    asst_txt = " ".join(
+        str(p.get("text") or "") for p in asst_parts if isinstance(p, dict) and p.get("type") == "text"
+    ).strip()
+    if not user_txt or not asst_txt:
+        return row, None
+
+    def _rebuild(new_user: str, new_asst: str, new_src: str) -> dict[str, Any]:
+        updated = dict(row)
+        new_u_parts = [p for p in user_parts if isinstance(p, dict) and p.get("type") != "text"]
+        new_u_parts.append({"type": "text", "text": new_user})
+        updated["messages"] = [
+            msgs[0],
+            {"role": "user", "content": new_u_parts},
+            {"role": "assistant", "content": [{"type": "text", "text": new_asst}]},
+        ]
+        updated["answer"] = new_asst
+        updated["source"] = new_src
+        return updated
+
+    if want_mcq and src == "finevision_scienceqa":
+        m = _SCIQA_ANS_RE.match(asst_txt)
+        if m and ("Choices:" in user_txt or "Options:" in user_txt):
+            letter = m.group(1).upper()
+            clean_u = re.sub(r"Answer with the letter\.?\s*$", "", user_txt, flags=re.IGNORECASE).strip()
+            clean_u = f"{clean_u}\nRespond with ONLY the letter of the correct option (e.g. A, B, C, or D)."
+            return _rebuild(clean_u, letter, "finevision_scienceqa_mcq"), "mcq"
+
+    if want_mcq and src == "finevision_aokvqa":
+        m_opt = _AOK_OPTS_RE.search(user_txt)
+        if m_opt:
+            opts = [o.strip() for o in m_opt.group(1).split(",") if o.strip()]
+            ans_clean = asst_txt.rstrip(".! ").strip().lower()
+            if len(opts) == 4:
+                matches = [i for i, o in enumerate(opts) if o.lower() == ans_clean]
+                if len(matches) == 1:
+                    letters = ("A", "B", "C", "D")
+                    letter = letters[matches[0]]
+                    stem = user_txt[: m_opt.start()].strip()
+                    stem = re.sub(
+                        r"Make your selection from the four choices given to correctly answer the question\.?\s*$",
+                        "",
+                        stem,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    opt_block = "\n".join(f"({letters[i]}) {opts[i]}" for i in range(4))
+                    clean_u = (
+                        f"{stem}\n{opt_block}\n"
+                        "Respond with ONLY the letter of the correct option (e.g. A, B, C, or D)."
+                    )
+                    return _rebuild(clean_u, letter, "finevision_aokvqa_mcq"), "mcq"
+
+    if (want_yes or want_no) and src == "finevision_spatialsense":
+        m_yn = _YESNO_LEAD_RE.match(asst_txt)
+        if m_yn:
+            yn = m_yn.group(1).capitalize()
+            if (yn == "Yes" and want_yes) or (yn == "No" and want_no):
+                clean_u = f"{user_txt.rstrip()} Respond with ONLY Yes or No."
+                return _rebuild(clean_u, yn, "finevision_spatialsense_yesno"), f"yesno_{yn.lower()}"
+
+    return row, None
+
+
+def upgrade_finevision_stage_in_memory(
+    ds: Dataset,
+    *,
+    target_mcq: int = 2000,
+    target_yesno: int = 1000,
+) -> tuple[Dataset, dict[str, int]]:
+    """Upgrade FineVision ScienceQA/A-OKVQA/SpatialSense rows to strict single-letter MCQ and Yes/No."""
+    stats = Counter()
+    target_yes = target_yesno // 2
+    target_no = target_yesno - target_yes
+
+    def _map_fn(row: dict[str, Any]) -> dict[str, Any]:
+        want_mcq = stats["mcq"] < target_mcq
+        want_yes = stats["yesno_yes"] < target_yes
+        want_no = stats["yesno_no"] < target_no
+        if not (want_mcq or want_yes or want_no):
+            return row
+        new_row, tag = normalize_finevision_mcq_and_yesno_row(
+            row, want_mcq=want_mcq, want_yes=want_yes, want_no=want_no
+        )
+        if tag is not None:
+            stats[tag] += 1
+            if tag.startswith("yesno_"):
+                stats["yesno_total"] += 1
+        return new_row
+
+    upgraded = ds.map(_map_fn, desc="Normalizing FineVision MCQ & Yes/No anchors")
+    logger.info("Upgraded FineVision format anchors: %s", dict(stats))
+    return upgraded, dict(stats)
+
+
+def collect_existing_stage_identifiers(stages_dir: Path, stage_names: list[str]) -> tuple[set[str], set[int]]:
+    """Extract already-used image SHAs and COCO image_ids from cached group_keys.json files."""
+    shas: set[str] = set()
+    coco_ids: set[int] = set()
+    for name in stage_names:
+        gk_path = stages_dir / name / "group_keys.json"
+        if not gk_path.is_file():
+            continue
+        for gk in json.loads(gk_path.read_text(encoding="utf-8")):
+            if gk.startswith("coco:"):
+                with contextlib.suppress(ValueError):
+                    coco_ids.add(int(gk.split(":", 1)[1]))
+            elif ":" in gk:
+                prefix, val = gk.split(":", 1)
+                if prefix in ("oi", "fv_ui", "fv_sp", "fv_tq", "fv_ocr", "fv_vqa") and len(val) == 64:
+                    shas.add(val)
+    return shas, coco_ids
+
+
+def run_stage_v2_enrichment(
+    *,
+    eval_index: EvalDedupIndex,
+    phash_threshold: int,
+    seen_shas: set[str],
+    seen_coco_ids: set[int],
+    stage_dir: Path,
+    tmp_cache: Path,
+    target_oi_collage: int = 2200,
+    target_coco_collage: int = 1000,
+    target_oi_dense_crop: int = 800,
+    target_coco_count_boxed: int = 1600,
+    target_oi_count_boxed: int = 1500,
+    target_high_count_bare: int = 1500,
+    target_extra_mcq: int = 250,
+    seed: int = 42,
+) -> set[str]:
+    """Build Stage 6 (`v2_enrichment`): 4k ultra-dense 40-140 box scenes, 3.1k 0..25 count_boxes, 1.5k 11..25 counts."""
+    if _stage_is_complete(stage_dir):
+        logger.info("Stage v2_enrichment already complete at %s; reusing.", stage_dir)
+        return seen_shas
+
+    rng = random.Random(seed + 606)
+    _, blocked_img_ids = _load_refcoco_train_index_and_blocklist()
+    cat_names: list[str] = list(COCO_80_CLASSES)
+
+    rows: list[dict[str, Any]] = []
+    gkeys: list[str] = []
+    audit: Counter = Counter()
+    counts = Counter()
+
+    # 6a. COCO pass: 2x2 ultra-dense collages (40-130 boxes) + uncapped 1..25 count_boxes + 11..25 bare counts
+    coco_high_bare_target = target_high_count_bare // 3
+    coco_tile_buf: list[tuple[Image.Image, list[tuple[str, tuple[int, int, int, int]]]]] = []
+    if target_coco_collage > 0 or target_coco_count_boxed > 0 or coco_high_bare_target > 0:
+        coco = load_dataset(
+            "detection-datasets/coco", data_files={"train": "data/train-*.parquet"}, split="train", streaming=True
+        )
+        cbox_buckets: Counter = Counter()
+        per_cbox_bkt = max(1, target_coco_count_boxed // 8)
+        for raw_row in coco:
+            if (
+                counts["coco_collage"] >= target_coco_collage
+                and counts["coco_cbox"] >= target_coco_count_boxed
+                and counts["coco_high_bare"] >= coco_high_bare_target
+                and counts["extra_mcq"] >= target_extra_mcq
+            ):
+                break
+            img_id = int(raw_row["image_id"])
+            if img_id in blocked_img_ids or img_id in seen_coco_ids:
+                continue
+            raw_img = decode_row_image(raw_row["image"])
+            clean, sha = _image_is_clean(raw_img, eval_index, phash_threshold, audit)
+            if not clean or sha in seen_shas:
+                continue
+
+            w = float(raw_row.get("width") or raw_img.size[0])
+            h = float(raw_row.get("height") or raw_img.size[1])
+            objs = raw_row.get("objects") or {}
+            cats = objs.get("category") or []
+            bboxes = objs.get("bbox") or []
+
+            by_cat: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+            all_labeled: list[tuple[str, tuple[int, int, int, int]]] = []
+            for cid, box in zip(cats, bboxes, strict=True):
+                c_idx = int(cid)
+                if not (0 <= c_idx < len(cat_names)):
+                    continue
+                if len(box) == 4 and (box[2] <= box[0] or box[3] <= box[1]):
+                    nb = pixel_xywh_to_norm1000_box(box, w, h)
+                else:
+                    nb = pixel_xyxy_to_norm1000_box(box, w, h)
+                if nb is not None:
+                    cname = cat_names[c_idx]
+                    by_cat[cname].append(nb)
+                    all_labeled.append((cname, nb))
+            if not all_labeled:
+                continue
+
+            # Reserve dense tiles exclusively for 2x2 collages so tile images never leak across splits!
+            if counts["coco_collage"] < target_coco_collage and 10 <= len(all_labeled) <= 38:
+                seen_coco_ids.add(img_id)
+                seen_shas.add(sha)
+                coco_tile_buf.append((resize_rgb_image(raw_img, 560), all_labeled))
+                if len(coco_tile_buf) == 4:
+                    col_img, col_boxes = build_dense_collage_2x2(coco_tile_buf, cell_side=560, min_box_norm=4)
+                    coco_tile_buf.clear()
+                    col_clean, col_sha = _image_is_clean(col_img, eval_index, phash_threshold, audit)
+                    if col_clean and len(col_boxes) >= 36:
+                        by_c: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+                        for lbl, b in col_boxes:
+                            by_c[lbl].append(b)
+                        present = sorted(by_c.keys(), key=lambda k: len(by_c[k]), reverse=True)
+                        chosen_cls = present[: min(len(present), rng.randint(4, 10))]
+                        sub_boxes = [(c, b) for c in chosen_cls for b in by_c[c]]
+                        if 35 <= len(sub_boxes) <= 140:
+                            absent_pool = [c for c in cat_names if c not in by_c]
+                            distractors = rng.sample(absent_pool, k=min(len(absent_pool), rng.randint(1, 3)))
+                            q_cls = chosen_cls + distractors
+                            rng.shuffle(q_cls)
+                            c_enc = encode_image_jpeg_bytes(col_img, quality=92)
+                            rows.append(
+                                build_multiclass_detection_row(
+                                    c_enc, sub_boxes, q_cls, source="coco_train_dense_collage"
+                                )
+                            )
+                            gkeys.append(f"coco_col:{col_sha}")
+                            counts["coco_collage"] += 1
+                continue
+
+            # High bare count 11..25 + 0..25 box-grounded counting + backup MCQ letters
+            high_cats = [(c, len(bs), bs) for c, bs in by_cat.items() if 11 <= len(bs) <= 25]
+            cbox_cats = [(c, len(bs), bs) for c, bs in by_cat.items() if 3 <= len(bs) <= 25]
+            if not high_cats and not cbox_cats:
+                continue
+
+            seen_coco_ids.add(img_id)
+            seen_shas.add(sha)
+            gkey = f"coco_v2:{img_id}"
+            side = resolve_adaptive_side(int(w), int(h), SCALE20K_DENSE_SIDES, len(all_labeled), rng)
+            img_enc = encode_image_jpeg_bytes(resize_rgb_image(raw_img, side), quality=92)
+
+            if high_cats and counts["coco_high_bare"] < coco_high_bare_target:
+                c_lbl, c_num, _ = high_cats[rng.randrange(len(high_cats))]
+                rows.append(
+                    build_bare_count_row(img_enc, c_lbl, c_num, source="coco_train_count_high_bare", rng=rng)
+                )
+                gkeys.append(gkey)
+                counts["coco_high_bare"] += 1
+
+            if cbox_cats and counts["coco_cbox"] < target_coco_count_boxed:
+                rng.shuffle(cbox_cats)
+                for c_lbl, c_num, c_bs in cbox_cats:
+                    bkt = "11-25" if c_num >= 11 else resolve_count_bucket(c_num)
+                    if cbox_buckets[bkt] < per_cbox_bkt + 120:
+                        rows.append(
+                            build_box_grounded_count_row(img_enc, c_lbl, c_bs, source="coco_train_count_boxed_v2")
+                        )
+                        gkeys.append(gkey)
+                        counts["coco_cbox"] += 1
+                        cbox_buckets[bkt] += 1
+                        break
+
+            if cbox_cats and counts["extra_mcq"] < target_extra_mcq:
+                c_lbl, c_num, _ = cbox_cats[0]
+                rows.append(build_count_mcq_row(img_enc, c_lbl, c_num, rng, source="coco_train_count_mcq"))
+                gkeys.append(gkey)
+                counts["extra_mcq"] += 1
+
+            if len(rows) > 0 and len(rows) % 1000 == 0:
+                logger.info("Stage v2_enrichment (COCO) progress: %d rows | %s", len(rows), dict(counts))
+
+    # 6b. OpenImages-600 pass: 2x2 ultra-dense collages (40-140 boxes), dense crops (15-90 boxes),
+    #     uncapped 3..25 count_boxes, and 11..25 bare counting
+    oi_high_bare_target = target_high_count_bare // 3
+    oi_tile_buf: list[tuple[Image.Image, list[tuple[str, tuple[int, int, int, int]]]]] = []
+    common_distractors = [
+        "person", "car", "dog", "cat", "chair", "table", "bicycle", "bottle", "bird", "book",
+        "boat", "bus", "tree", "flower", "laptop", "clock", "cup", "horse", "umbrella",
+        "backpack", "traffic light", "bench", "truck", "motorcycle", "window", "building",
+        "sign", "hat", "plant", "food", "fruit", "fish", "tool", "camera",
+    ]
+    if (
+        target_oi_collage > 0
+        or target_oi_dense_crop > 0
+        or target_oi_count_boxed > 0
+        or oi_high_bare_target > 0
+    ):
+        ds_oi = load_dataset("vikhyatk/openimages-bbox", split="train", streaming=True)
+        for raw_row in ds_oi:
+            if (
+                counts["oi_collage"] >= target_oi_collage
+                and counts["oi_crop"] >= target_oi_dense_crop
+                and counts["oi_cbox"] >= target_oi_count_boxed
+                and counts["oi_high_bare"] >= oi_high_bare_target
+            ):
+                break
+            raw_img = decode_row_image(raw_row["image"])
+            clean, sha = _image_is_clean(raw_img, eval_index, phash_threshold, audit)
+            if not clean or sha in seen_shas:
+                continue
+
+            objs = raw_row.get("objects") or []
+            by_lbl: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+            all_labeled = []
+            for obj in objs:
+                lbl = str(obj.get("label") or "").strip().lower()
+                if not lbl:
+                    continue
+                nb = clip_norm1000(
+                    float(obj["xmin"]) * 1000.0,
+                    float(obj["ymin"]) * 1000.0,
+                    float(obj["xmax"]) * 1000.0,
+                    float(obj["ymax"]) * 1000.0,
+                )
+                if nb is not None:
+                    by_lbl[lbl].append(nb)
+                    all_labeled.append((lbl, nb))
+            if len(all_labeled) < 4:
+                continue
+
+            # Exclusive 2x2 collage tiles (10-38 boxes per tile -> 40-140 boxes per 2x2 collage)
+            if counts["oi_collage"] < target_oi_collage and 10 <= len(all_labeled) <= 38:
+                seen_shas.add(sha)
+                oi_tile_buf.append((resize_rgb_image(raw_img, 560), all_labeled))
+                if len(oi_tile_buf) == 4:
+                    col_img, col_boxes = build_dense_collage_2x2(oi_tile_buf, cell_side=560, min_box_norm=4)
+                    oi_tile_buf.clear()
+                    col_clean, col_sha = _image_is_clean(col_img, eval_index, phash_threshold, audit)
+                    if col_clean and len(col_boxes) >= 36:
+                        by_c = defaultdict(list)
+                        for lbl, b in col_boxes:
+                            by_c[lbl].append(b)
+                        present = sorted(by_c.keys(), key=lambda k: len(by_c[k]), reverse=True)
+                        chosen_cls = present[: min(len(present), rng.randint(4, 12))]
+                        sub_boxes = [(c, b) for c in chosen_cls for b in by_c[c]]
+                        if 35 <= len(sub_boxes) <= 140:
+                            absent_cands = [d for d in common_distractors if d not in by_c]
+                            distractors = rng.sample(absent_cands, k=min(len(absent_cands), rng.randint(1, 3)))
+                            q_cls = chosen_cls + distractors
+                            rng.shuffle(q_cls)
+                            c_enc = encode_image_jpeg_bytes(col_img, quality=92)
+                            rows.append(
+                                build_multiclass_detection_row(
+                                    c_enc, sub_boxes, q_cls, source="openimages600_dense_collage"
+                                )
+                            )
+                            gkeys.append(f"oi_col:{col_sha}")
+                            counts["oi_collage"] += 1
+                continue
+
+            high_lbls = [(c, len(bs), bs) for c, bs in by_lbl.items() if 11 <= len(bs) <= 25]
+            cbox_lbls = [(c, len(bs), bs) for c, bs in by_lbl.items() if 4 <= len(bs) <= 25]
+            can_crop = counts["oi_crop"] < target_oi_dense_crop and len(all_labeled) >= 18
+            if not (
+                can_crop
+                or (high_lbls and counts["oi_high_bare"] < oi_high_bare_target)
+                or (cbox_lbls and counts["oi_cbox"] < target_oi_count_boxed)
+            ):
+                continue
+
+            seen_shas.add(sha)
+            gkey = f"oi_v2:{sha}"
+            w_i, h_i = raw_img.size
+            side = resolve_adaptive_side(w_i, h_i, SCALE20K_DENSE_SIDES, len(all_labeled), rng)
+            img_enc = encode_image_jpeg_bytes(resize_rgb_image(raw_img, side), quality=92)
+
+            if can_crop:
+                cropped = build_dense_crop(raw_img, all_labeled, rng, min_boxes=15, max_boxes=90)
+                if cropped is not None:
+                    cr_img, cr_boxes = cropped
+                    cr_clean, _ = _image_is_clean(cr_img, eval_index, phash_threshold, audit)
+                    if cr_clean:
+                        cr_present = sorted({lbl for lbl, _ in cr_boxes})[:12]
+                        cr_sub = [(lbl_c, b) for lbl_c, b in cr_boxes if lbl_c in set(cr_present)]
+                        if 15 <= len(cr_sub) <= 95:
+                            cr_abs = rng.sample(
+                                [d for d in common_distractors if d not in set(cr_present)], k=2
+                            )
+                            cr_q = cr_present + cr_abs
+                            rng.shuffle(cr_q)
+                            cr_enc = encode_image_jpeg_bytes(resize_rgb_image(cr_img, 1008), quality=92)
+                            rows.append(
+                                build_multiclass_detection_row(
+                                    cr_enc, cr_sub, cr_q, source="openimages600_dense_crop"
+                                )
+                            )
+                            gkeys.append(gkey)
+                            counts["oi_crop"] += 1
+
+            if high_lbls and counts["oi_high_bare"] < oi_high_bare_target:
+                c_lbl, c_num, _ = high_lbls[rng.randrange(len(high_lbls))]
+                rows.append(
+                    build_bare_count_row(img_enc, c_lbl, c_num, source="openimages600_count_high_bare", rng=rng)
+                )
+                gkeys.append(gkey)
+                counts["oi_high_bare"] += 1
+
+            if cbox_lbls and counts["oi_cbox"] < target_oi_count_boxed:
+                c_lbl, _, c_bs = cbox_lbls[rng.randrange(len(cbox_lbls))]
+                rows.append(
+                    build_box_grounded_count_row(img_enc, c_lbl, c_bs, source="openimages600_count_boxed")
+                )
+                gkeys.append(gkey)
+                counts["oi_cbox"] += 1
+
+            if len(rows) > 0 and len(rows) % 1000 == 0:
+                logger.info("Stage v2_enrichment (OpenImages) progress: %d rows | %s", len(rows), dict(counts))
+
+    # 6c. TallyQA high bare counts (11..25) to fill remaining target_high_count_bare
+    tq_needed = max(0, target_high_count_bare - counts["coco_high_bare"] - counts["oi_high_bare"])
+    if tq_needed > 0:
+        try:
+            ds_tq = load_dataset("HuggingFaceM4/FineVision", "tallyqa", split="train", streaming=True)
+            for raw_row in ds_tq:
+                if counts["tq_high_bare"] >= tq_needed:
+                    break
+                imgs = raw_row.get("images") or []
+                texts = raw_row.get("texts") or []
+                if not imgs or not texts:
+                    continue
+                chosen_qa: tuple[str, int] | None = None
+                for turn in texts:
+                    if not isinstance(turn, dict):
+                        continue
+                    q = (
+                        str(turn.get("user") or "")
+                        .replace("<image>", "")
+                        .replace("Give a very brief answer.", "")
+                        .strip()
+                    )
+                    a = str(turn.get("assistant") or "").strip().rstrip(".")
+                    if q and re.fullmatch(r"\d+", a):
+                        val = int(a)
+                        if 11 <= val <= 25:
+                            chosen_qa = (q, val)
+                            break
+                if chosen_qa is None:
+                    continue
+                raw_img = decode_row_image(imgs[0])
+                clean, sha = _image_is_clean(raw_img, eval_index, phash_threshold, audit)
+                if not clean or sha in seen_shas:
+                    continue
+                seen_shas.add(sha)
+                q_str, val = chosen_qa
+                img_enc = encode_image_jpeg_bytes(resize_rgb_image(raw_img, 896), quality=92)
+                rows.append(
+                    make_halo_row(
+                        system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+                        user_text=f"{q_str} Respond with ONLY the integer count.",
+                        assistant_text=str(val),
+                        images=[img_enc],
+                        answer=str(val),
+                        solution="",
+                        confidence=1.0,
+                        source="finevision_tallyqa_high_bare",
+                        task_type="counting",
+                    )
+                )
+                gkeys.append(f"fv_tqh:{sha}")
+                counts["tq_high_bare"] += 1
+        except Exception as exc:
+            logger.warning("FineVision tallyqa high-count pass failed: %s", exc)
+
+    _save_stage_chunked(rows, gkeys, stage_dir, tmp_cache, audit_extra={"counts": dict(counts), "audit": dict(audit)})
+    gc.collect()
+    return seen_shas
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build leak-free grounding_100k_v1 open dataset on CPU.")
+    parser = argparse.ArgumentParser(description="Build leak-free grounding_100k (v1/v2) open dataset on CPU.")
     parser.add_argument("--output_dir", type=Path, required=True, help="Output directory (writes hf_dataset/ + stages/).")
     parser.add_argument(
         "--eval_dedup_index",
@@ -1182,15 +1680,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to eval_dedup_index_with_rf_odv2_local_v1.json.",
     )
     parser.add_argument(
+        "--reuse_stages_dir",
+        type=Path,
+        default=None,
+        help="Optional existing stages/ directory (e.g. grounding_100k_v1/stages) to symlink zero-copy before v2 enrichment.",
+    )
+    parser.add_argument(
+        "--dataset_version",
+        type=str,
+        choices=["v1", "v2"],
+        default="v2",
+        help="Dataset recipe version ('v2' adds 4k 40-140 box collages/crops, 0..25 count_boxes boost, and strict MCQ/Yes-No).",
+    )
+    parser.add_argument(
         "--scale20k_dir",
         type=Path,
         default=None,
-        help="Optional local scale_20k dataset (OFF by default to keep grounding_100k_v1 100% pure-open & model-agnostic).",
+        help="Optional local scale_20k dataset (OFF by default to keep dataset 100% pure-open & model-agnostic).",
     )
     parser.add_argument("--phash_threshold", type=int, default=6)
     parser.add_argument("--test_fraction", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--smoke", action="store_true", help="Build a tiny ~500-row smoke dataset to validate all 5 stages.")
+    parser.add_argument("--smoke", action="store_true", help="Build a tiny ~600-row smoke dataset to validate all stages.")
     return parser.parse_args(argv)
 
 
@@ -1208,7 +1719,23 @@ def main(argv: list[str] | None = None) -> int:
     eval_index = EvalDedupIndex.load(args.eval_dedup_index)
     logger.info("Loaded eval dedup index from %s (%d sha256 entries).", args.eval_dedup_index, len(eval_index.sha256s))
 
-    seen_shas: set[str] = set()
+    base_v1_stages = ["coco_ref", "openimages", "doclaynet", "finevision", "open_text"]
+    if args.reuse_stages_dir is not None and args.reuse_stages_dir.is_dir():
+        src_stages = args.reuse_stages_dir.resolve()
+        for sname in base_v1_stages:
+            src_s = src_stages / sname
+            dst_s = stages_root / sname
+            if _stage_is_complete(src_s) and not dst_s.exists():
+                dst_s.symlink_to(src_s, target_is_directory=True)
+                logger.info("Zero-copy linked cached stage %s -> %s", dst_s, src_s)
+
+    seen_shas, seen_coco_ids = collect_existing_stage_identifiers(stages_root, base_v1_stages)
+    if seen_shas or seen_coco_ids:
+        logger.info(
+            "Pre-populated %d existing image SHAs and %d COCO image_ids from cached stages.",
+            len(seen_shas),
+            len(seen_coco_ids),
+        )
     stage_names: list[str] = []
 
     if args.scale20k_dir is not None and args.scale20k_dir.is_dir():
@@ -1287,11 +1814,37 @@ def main(argv: list[str] | None = None) -> int:
     )
     stage_names.append("open_text")
 
+    fv_upgrade_stats: dict[str, int] = {}
+    if args.dataset_version == "v2":
+        seen_shas = run_stage_v2_enrichment(
+            eval_index=eval_index,
+            phash_threshold=args.phash_threshold,
+            seen_shas=seen_shas,
+            seen_coco_ids=seen_coco_ids,
+            stage_dir=stages_root / "v2_enrichment",
+            tmp_cache=tmp_cache,
+            target_oi_collage=15 if args.smoke else 2200,
+            target_coco_collage=10 if args.smoke else 1000,
+            target_oi_dense_crop=10 if args.smoke else 800,
+            target_coco_count_boxed=15 if args.smoke else 1600,
+            target_oi_count_boxed=15 if args.smoke else 1500,
+            target_high_count_bare=15 if args.smoke else 1500,
+            target_extra_mcq=10 if args.smoke else 250,
+            seed=args.seed,
+        )
+        stage_names.append("v2_enrichment")
+
     # Assemble all stages zero-copy via Arrow concatenate_datasets, then split strictly by image group_key!
     stage_datasets: list[Dataset] = []
     all_gkeys: list[str] = []
     for name in stage_names:
         ds_s, gk_s = _load_stage_dataset_raw(stages_root / name)
+        if args.dataset_version == "v2" and name == "finevision":
+            ds_s, fv_upgrade_stats = upgrade_finevision_stage_in_memory(
+                ds_s,
+                target_mcq=20 if args.smoke else 1850,
+                target_yesno=12 if args.smoke else 1000,
+            )
         stage_datasets.append(ds_s)
         all_gkeys.extend(gk_s)
 
@@ -1336,7 +1889,9 @@ def main(argv: list[str] | None = None) -> int:
     fmt_audit = _compute_format_and_count_audit(sample_audit_rows)
 
     report = {
-        "dataset": "grounding_100k_v1",
+        "dataset": f"grounding_100k_{args.dataset_version}",
+        "dataset_version": args.dataset_version,
+        "finevision_format_upgrades": fv_upgrade_stats,
         "smoke": bool(args.smoke),
         "total_rows": total,
         "train_rows": len(train_ds),

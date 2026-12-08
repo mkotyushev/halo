@@ -1,0 +1,63 @@
+# SFT — Ministral 3 3B clean stock-Halo LM-only LoRA grounding & spatial post-training (D06 / E042 winner).
+# Freezes Pixtral ViT + PatchMerger projector and adapts all 26 language-model layers (r=64, alpha=128)
+# via stock `scripts/training/sft.py` with zero auxiliary heads or donor merges.
+# Launch: torchrun --nproc_per_node=1 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-3B-Instruct-2512-BF16
+attn_implementation: flash_attention_2
+use_liger_kernel: false               # Override with --use_liger_kernel=true when ministral3 Liger spec is active
+
+# --- Dataset ---
+dataset:
+  - /srv/bulk/ai/halo-data/grounding_100k_v2/hf_dataset
+conversation_field: messages
+images_field: images
+remove_unused_columns: false
+
+# --- LoRA (LM-only: E042 verified +15.15 pp Tier-1 with zero general forgetting) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training ---
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 4        # effective batch = 32
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 100
+weight_decay: 0.01
+max_grad_norm: 1.0
+bf16: true
+seed: 42
+
+# --- Sequence Length & Packing ---
+max_length: 4096
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-ministral3-3b-grounding-100k-v2-lora
+eval_strategy: steps
+eval_steps: 500
+save_strategy: steps
+save_steps: 500
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 10
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- Tokens & chat template ---
+assistant_message_template: "[/INST]"

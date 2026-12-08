@@ -1,0 +1,66 @@
+# Stage-2 Verifiable Spatial RLVR via Stock Halo VLM-SMPO for NVIDIA Nemotron-3.5-Bolt-E4B-BF16.
+# Trained on on-policy GroundingPI-mined (chosen, rejected) pairs (Round 1 anti-loop + Round 2 recall-deficit).
+# Launch: torchrun --nproc_per_node=1 scripts/training/preference/smpo.py <this config>
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16
+attn_implementation: sdpa
+
+# --- Dataset ---
+dataset: /mnt/halo/phase5/bolt_e4b_r1_smpo_pairs/hf_dataset
+
+# --- PEFT (LM-only LoRA: preserves Gemma-4 vision/audio towers and general retention) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- SMPO Hyperparameters ---
+beta: 1.0
+loss_type: smooth_lower_bound
+use_margin_schedule: true
+initial_margin: 0.05
+target_margin: 0.35
+chosen_sft_ratio: 1.0
+lower_clip_percentile: 0.02
+min_log_prob: -2.3
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 8
+num_train_epochs: 2.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.5e-05
+lr_scheduler_type: cosine
+warmup_steps: 15
+weight_decay: 0.01
+max_grad_norm: 1.0
+seed: 42
+
+# --- Sequence Lengths ---
+max_length: 4096
+max_prompt_length: 2560
+
+# --- Output ---
+output_dir: checkpoints/smpo-nemotron-bolt-e4b-stage2-rlvr-lora
+eval_strategy: steps
+eval_steps: 40
+save_strategy: steps
+save_steps: 80
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+dataset_num_proc: 4
+
+# --- Tokens ---
+pad_token: <pad>

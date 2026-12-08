@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 
 import pytest
+from PIL import Image
 
 from halo.data.pipeline.preferences import split_vlm_preference_row
+from scripts.before_training.build_vlm_rlvr_pairs import parse_args
 from scripts.before_training.vlm_rlvr_reward import (
     classify_row_task,
     compute_oversized_count,
     compute_raster_order_score,
+    compute_recall_deficit_penalty,
     detect_zlib_loop,
     mine_smpo_pair,
     rank_group_groundingpi,
@@ -135,8 +138,6 @@ def test_groundingpi_ranking_and_on_policy_vs_gt_rescue_mining() -> None:
 
 
 def test_halo_vlm_smpo_row_contract_compatibility() -> None:
-    from PIL import Image
-
     img = Image.new("RGB", (64, 64), color=(128, 64, 32))
     row = {
         "prompt": [
@@ -158,3 +159,41 @@ def test_halo_vlm_smpo_row_contract_compatibility() -> None:
     assert prompt_hist[-1]["role"] == "user"
     assert completions["chosen"][0]["role"] == "assistant"
     assert completions["rejected"][0]["role"] == "assistant"
+
+
+def test_grounding_100k_v2_sources_and_round2_recall_deficit() -> None:
+    assert classify_row_task("openimages600_dense_collage") == "multiclass_det"
+    assert classify_row_task("coco_train_dense_collage") == "multiclass_det"
+    assert classify_row_task("coco_train_count_boxed_v2") == "count_boxes"
+    assert classify_row_task("finevision_tallyqa_high_bare") == "count_bare"
+    assert classify_row_task("finevision_scienceqa_mcq") == "mcq"
+    assert classify_row_task("finevision_spatialsense_yesno") == "yesno"
+
+    # Dense 12-box scene: early-stopping at 2 boxes incurs recall-deficit penalty in Round 2 (weight=0.25)
+    gt_12 = json.dumps([[i * 60, 100, i * 60 + 40, 180] for i in range(12)])
+    early_stop_2 = json.dumps([[0, 100, 40, 180], [60, 100, 100, 180]])
+    full_10 = json.dumps([[i * 60, 100, i * 60 + 40, 180] for i in range(10)])
+
+    assert compute_recall_deficit_penalty(2, 2, 12, weight=0.0) == 0.0
+    assert compute_recall_deficit_penalty(2, 2, 12, weight=0.25) > 0.10
+
+    s_early_r1 = score_verifiable_rollout("singleclass_det", early_stop_2, gt_12, recall_deficit_weight=0.0)
+    s_early_r2 = score_verifiable_rollout("singleclass_det", early_stop_2, gt_12, recall_deficit_weight=0.25)
+    s_full_r2 = score_verifiable_rollout("singleclass_det", full_10, gt_12, recall_deficit_weight=0.25)
+    assert s_early_r2.r_strict < s_early_r1.r_strict
+    assert s_full_r2.r_strict > s_early_r2.r_strict
+
+    r1_args = parse_args(["--model_id", "m", "--source_dataset", "d", "--output_dir", "o", "--rl_round", "1"])
+    r2_args = parse_args(["--model_id", "m", "--source_dataset", "d", "--output_dir", "o", "--rl_round", "2"])
+    assert (r1_args.num_sampled, r1_args.max_new_tokens_dense, r1_args.allow_gt_rescue, r1_args.recall_deficit_weight) == (
+        3,
+        1024,
+        True,
+        0.0,
+    )
+    assert (r2_args.num_sampled, r2_args.max_new_tokens_dense, r2_args.allow_gt_rescue, r2_args.recall_deficit_weight) == (
+        5,
+        1536,
+        False,
+        0.25,
+    )

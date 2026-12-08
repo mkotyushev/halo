@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 
 import pytest
 from PIL import Image
@@ -13,10 +14,12 @@ from scripts.before_training.build_grounding_100k import (
     build_referring_row,
     build_single_class_det_row,
     cxcywh_unit_to_norm1000_box,
+    normalize_finevision_mcq_and_yesno_row,
     parse_groundui_box_norm1000,
     pixel_xywh_to_norm1000_box,
     pixel_xyxy_to_norm1000_box,
 )
+from scripts.eval.vision_dedup import DEFAULT_TRAIN_SYSTEM_PROMPT, make_halo_row
 
 pytestmark = pytest.mark.cpu
 
@@ -42,8 +45,6 @@ def test_coordinate_converters_and_groundui_parser():
 
 
 def test_canonical_row_builders_match_eval_schemas():
-    import random
-
     img = Image.new("RGB", (64, 64), color=(120, 140, 160))
 
     ref_row = build_referring_row(img, "the blue shirt on left", (10, 20, 200, 300), source="refcoco_train")
@@ -68,3 +69,53 @@ def test_canonical_row_builders_match_eval_schemas():
     cnt_row = build_bare_count_row(img, "Dog", 4, source="coco_train_count_bare", rng=random.Random(0))
     assert cnt_row["task_type"] == "counting"
     assert cnt_row["answer"] == "4"
+
+
+def test_v2_finevision_mcq_and_yesno_normalizer():
+    sci_row = make_halo_row(
+        system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+        user_text="Question: Which state is north?\nChoices:\nA. Texas\nB. Maine\nAnswer with the letter.",
+        assistant_text="Answer: B",
+        images=[],
+        answer="Answer: B",
+        solution="",
+        confidence=1.0,
+        source="finevision_scienceqa",
+        task_type="self_replay_vqa",
+    )
+    up_sci, tag_sci = normalize_finevision_mcq_and_yesno_row(sci_row, want_mcq=True, want_yes=True, want_no=True)
+    assert tag_sci == "mcq"
+    assert up_sci["answer"] == "B"
+    assert up_sci["source"] == "finevision_scienceqa_mcq"
+
+    aok_row = make_halo_row(
+        system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+        user_text="What is the man awaiting?\nMake your selection from the four choices given to correctly answer the question.\nOptions: Skateboarder, train, delivery, cab.",
+        assistant_text="Cab.",
+        images=[],
+        answer="Cab.",
+        solution="",
+        confidence=1.0,
+        source="finevision_aokvqa",
+        task_type="self_replay_vqa",
+    )
+    up_aok, tag_aok = normalize_finevision_mcq_and_yesno_row(aok_row, want_mcq=True, want_yes=True, want_no=True)
+    assert tag_aok == "mcq"
+    assert up_aok["answer"] == "D"
+    assert up_aok["source"] == "finevision_aokvqa_mcq"
+
+    yn_row = make_halo_row(
+        system_prompt=DEFAULT_TRAIN_SYSTEM_PROMPT,
+        user_text="Is there a cat on the ground?",
+        assistant_text="Yes. Looking at the image, the cat is on the ground.",
+        images=[],
+        answer="Yes. Looking at the image, the cat is on the ground.",
+        solution="",
+        confidence=1.0,
+        source="finevision_spatialsense",
+        task_type="self_replay_vqa",
+    )
+    up_yn, tag_yn = normalize_finevision_mcq_and_yesno_row(yn_row, want_mcq=True, want_yes=True, want_no=False)
+    assert tag_yn == "yesno_yes"
+    assert up_yn["answer"] == "Yes"
+    assert up_yn["source"] == "finevision_spatialsense_yesno"

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from scripts.eval.vision_metrics import (
     LabeledBox,
@@ -48,15 +49,78 @@ MULTICLASS_DET_SOURCES = frozenset(
         "openimages_dense_crop",
         "openimages_dense_collage",
         "openimages_dense_rot",
+        "openimages600_multi_det",
+        "openimages600_rot_det",
+        "openimages600_dense_collage",
+        "openimages600_dense_crop",
+        "coco_train_multi_det",
+        "coco_train_dense_crop",
+        "coco_train_dense_collage",
+        "doclaynet_layout_multi",
     }
 )
-SINGLECLASS_DET_SOURCES = frozenset({"openimages_det", "openimages_det_multi"})
-ABSENT_SOURCES = frozenset({"openimages_absent"})
-REFERRING_SOURCES = frozenset({"openimages_ref_nebius"})
-COUNT_BOXES_SOURCES = frozenset({"openimages_count_boxes"})
-COUNT_BARE_SOURCES = frozenset({"pixmo_count_bare", "openimages_count_bare_gt"})
-MCQ_SOURCES = frozenset({"self_replay_visual_mcq", "pixmo_count_mcq"})
-YESNO_SOURCES = frozenset({"self_replay_yesno_vqa"})
+SINGLECLASS_DET_SOURCES = frozenset(
+    {
+        "openimages_det",
+        "openimages_det_multi",
+        "openimages600_single_det",
+        "coco_train_single_det",
+        "doclaynet_layout_single",
+    }
+)
+ABSENT_SOURCES = frozenset(
+    {
+        "openimages_absent",
+        "openimages600_absent",
+        "coco_train_absent",
+        "doclaynet_layout_absent",
+    }
+)
+REFERRING_SOURCES = frozenset(
+    {
+        "openimages_ref_nebius",
+        "refcoco_train",
+        "refcocoplus_train",
+        "refcocog_train",
+        "finevision_groundui",
+    }
+)
+COUNT_BOXES_SOURCES = frozenset(
+    {
+        "openimages_count_boxes",
+        "coco_train_count_boxed",
+        "coco_train_count_boxed_v2",
+        "openimages600_count_boxed",
+    }
+)
+COUNT_BARE_SOURCES = frozenset(
+    {
+        "pixmo_count_bare",
+        "openimages_count_bare_gt",
+        "finevision_tallyqa_bare",
+        "finevision_tallyqa_high_bare",
+        "coco_train_count_bare",
+        "coco_train_count_high_bare",
+        "openimages600_count_high_bare",
+    }
+)
+MCQ_SOURCES = frozenset(
+    {
+        "self_replay_visual_mcq",
+        "pixmo_count_mcq",
+        "finevision_scienceqa_mcq",
+        "finevision_aokvqa_mcq",
+        "openimages600_count_mcq",
+        "coco_train_count_mcq",
+    }
+)
+YESNO_SOURCES = frozenset(
+    {
+        "self_replay_yesno_vqa",
+        "finevision_spatialsense_yesno",
+        "coco_train_yesno",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -185,6 +249,26 @@ def compute_oversized_count(
     return sum(1 for b in pred_boxes if compute_box_area_fraction(b) >= pred_area_thresh)
 
 
+def compute_recall_deficit_penalty(
+    tp50: int,
+    n_pred: int,
+    n_gt: int,
+    *,
+    weight: float = 0.0,
+    min_dense_gt: int = 8,
+    target_recall: float = 0.85,
+) -> float:
+    """Penalize premature early-stopping on dense scenes (Round 2) without rewarding unmatched box spam."""
+    if weight <= 0.0 or n_gt < min_dense_gt:
+        return 0.0
+    recall_50 = float(tp50) / float(max(n_gt, 1))
+    if recall_50 >= target_recall:
+        return 0.0
+    underpred_ratio = max(0.0, (target_recall * float(n_gt) - float(n_pred)) / float(n_gt))
+    recall_gap = max(0.0, target_recall - recall_50)
+    return float(weight * (0.65 * underpred_ratio + 0.35 * recall_gap))
+
+
 def _strict_json_parse(text: str) -> tuple[bool, Any]:
     """Parse raw text (or single fenced JSON block) cleanly without trailing garbage."""
     stripped = (text or "").strip()
@@ -207,8 +291,6 @@ def _soft_iou_recall(
     """Continuous Hungarian mean IoU normalized by ``max(len(pred), len(gt))`` for smooth partial-overlap signal."""
     if not pred_boxes or not gt_boxes:
         return 0.0
-    from scipy.optimize import linear_sum_assignment
-
     iou_mat = _compute_iou_matrix(pred_boxes, gt_boxes)
     row_ind, col_ind = linear_sum_assignment(-iou_mat)
     total_iou = float(sum(iou_mat[r, c] for r, c in zip(row_ind, col_ind, strict=True)))
@@ -222,6 +304,7 @@ def _score_unlabeled_detection_set(
     raw_text: str,
     format_ok: bool,
     finish_reason: str = "stop",
+    recall_deficit_weight: float = 0.0,
 ) -> RolloutScore:
     """Score single-class detection or absent abstention with multi-IoU F1, soft IoU, dup/oversized/loop penalties."""
     n_pred = len(pred_boxes)
@@ -291,8 +374,9 @@ def _score_unlabeled_detection_set(
     dup_pen = min(0.35, 0.30 * dup_rate + 0.03 * dup_count)
     over_pen = min(0.21, 0.07 * oversized_count)
     loop_pen = 0.50 if is_loop else (0.15 if truncated else 0.0)
+    rec_pen = compute_recall_deficit_penalty(m50.tp, n_pred, n_gt, weight=recall_deficit_weight)
 
-    r_set = max(-0.5, 0.70 * f1_50 + 0.30 * soft_iou - 0.5 * dup_pen - 0.5 * loop_pen)
+    r_set = max(-0.5, 0.70 * f1_50 + 0.30 * soft_iou - 0.5 * dup_pen - 0.5 * loop_pen - rec_pen)
     r_strict = (
         0.50 * ((f1_50 + f1_75 + f1_95) / 3.0)
         + 0.25 * m50.mean_matched_iou
@@ -302,6 +386,7 @@ def _score_unlabeled_detection_set(
         - dup_pen
         - over_pen
         - loop_pen
+        - rec_pen
     )
     return RolloutScore(
         task_kind="singleclass_det",
@@ -327,6 +412,7 @@ def _score_multiclass_detection(
     gt_text: str,
     *,
     finish_reason: str = "stop",
+    recall_deficit_weight: float = 0.0,
 ) -> RolloutScore:
     """Score multi-class ``[{"label", "bbox"}]`` detection with class-matched Hungarian F1 and loop penalties."""
     gt_parsed, _ = parse_labeled_boxes(gt_text)
@@ -399,8 +485,9 @@ def _score_multiclass_detection(
     dup_pen = min(0.35, 0.30 * dup_rate + 0.03 * dup_count)
     over_pen = min(0.21, 0.07 * oversized_count)
     loop_pen = 0.50 if is_loop else (0.15 if truncated else 0.0)
+    rec_pen = compute_recall_deficit_penalty(tp50, n_pred, n_gt, weight=recall_deficit_weight)
 
-    r_set = max(-0.5, 0.70 * f1_50 + 0.30 * soft_iou - 0.5 * dup_pen - 0.5 * loop_pen)
+    r_set = max(-0.5, 0.70 * f1_50 + 0.30 * soft_iou - 0.5 * dup_pen - 0.5 * loop_pen - rec_pen)
     r_strict = (
         0.50 * ((f1_50 + f1_75 + f1_95) / 3.0)
         + 0.25 * mean_iou
@@ -410,6 +497,7 @@ def _score_multiclass_detection(
         - dup_pen
         - over_pen
         - loop_pen
+        - rec_pen
     )
     return RolloutScore(
         task_kind="multiclass_det",
@@ -478,7 +566,13 @@ def _score_referring(pred_text: str, gt_text: str, *, finish_reason: str = "stop
     )
 
 
-def _score_count_boxes(pred_text: str, gt_text: str, *, finish_reason: str = "stop") -> RolloutScore:
+def _score_count_boxes(
+    pred_text: str,
+    gt_text: str,
+    *,
+    finish_reason: str = "stop",
+    recall_deficit_weight: float = 0.0,
+) -> RolloutScore:
     """Score joint box-grounded counting `{"boxes": [...], "count": N}` with box-count self-consistency."""
     gt_ok, gt_obj = _strict_json_parse(gt_text)
     gt_boxes = parse_boxes(gt_text)
@@ -488,15 +582,25 @@ def _score_count_boxes(pred_text: str, gt_text: str, *, finish_reason: str = "st
     pred_boxes = parse_boxes(pred_text)
     pred_count: int | None = None
     format_ok = False
-    if json_ok and isinstance(pred_obj, dict) and "boxes" in pred_obj and "count" in pred_obj:
-        if isinstance(pred_obj["boxes"], list) and isinstance(pred_obj["count"], int) and not isinstance(pred_obj["count"], bool):
+    if (
+        json_ok
+        and isinstance(pred_obj, dict)
+        and isinstance(pred_obj.get("boxes"), list)
+        and isinstance(pred_obj.get("count"), int)
+        and not isinstance(pred_obj.get("count"), bool)
+    ):
             pred_count = int(pred_obj["count"])
             format_ok = True
     if pred_count is None:
         pred_count = len(pred_boxes) if pred_boxes else None
 
     det_score = _score_unlabeled_detection_set(
-        pred_boxes, gt_boxes, raw_text=pred_text, format_ok=format_ok, finish_reason=finish_reason
+        pred_boxes,
+        gt_boxes,
+        raw_text=pred_text,
+        format_ok=format_ok,
+        finish_reason=finish_reason,
+        recall_deficit_weight=recall_deficit_weight,
     )
     exact_cnt = 1.0 if (pred_count is not None and pred_count == gt_count) else 0.0
     smooth_cnt = (
@@ -616,23 +720,33 @@ def score_verifiable_rollout(
     gt_text: str,
     *,
     finish_reason: str = "stop",
+    recall_deficit_weight: float = 0.0,
 ) -> RolloutScore:
     """Dispatch deterministic verifiable scoring for any supported perception or VQA task kind."""
     if task_kind == "multiclass_det":
-        return _score_multiclass_detection(pred_text, gt_text, finish_reason=finish_reason)
+        return _score_multiclass_detection(
+            pred_text, gt_text, finish_reason=finish_reason, recall_deficit_weight=recall_deficit_weight
+        )
     if task_kind in ("singleclass_det", "absent"):
         gt_boxes = parse_boxes(gt_text)
         pred_boxes = parse_boxes(pred_text)
         json_ok, json_obj = _strict_json_parse(pred_text)
         format_ok = bool(json_ok and isinstance(json_obj, list))
         sc = _score_unlabeled_detection_set(
-            pred_boxes, gt_boxes, raw_text=pred_text, format_ok=format_ok, finish_reason=finish_reason
+            pred_boxes,
+            gt_boxes,
+            raw_text=pred_text,
+            format_ok=format_ok,
+            finish_reason=finish_reason,
+            recall_deficit_weight=recall_deficit_weight,
         )
         return RolloutScore(**{**sc.__dict__, "task_kind": task_kind})
     if task_kind == "referring":
         return _score_referring(pred_text, gt_text, finish_reason=finish_reason)
     if task_kind == "count_boxes":
-        return _score_count_boxes(pred_text, gt_text, finish_reason=finish_reason)
+        return _score_count_boxes(
+            pred_text, gt_text, finish_reason=finish_reason, recall_deficit_weight=recall_deficit_weight
+        )
     if task_kind == "count_bare":
         return _score_count_bare(pred_text, gt_text, finish_reason=finish_reason)
     if task_kind in ("mcq", "yesno"):
@@ -666,6 +780,7 @@ def mine_smpo_pair(
     min_margin: float = 0.08,
     near_perfect_floor: float = 0.92,
     allow_gt_rescue: bool = True,
+    recall_deficit_weight: float = 0.0,
 ) -> MinedPair | None:
     """Select one high-contrast ``(chosen, rejected)`` pair from K rollouts, with GT rescue for 0/K hard rows."""
     if len(candidates) != len(scores):
@@ -736,7 +851,9 @@ def mine_smpo_pair(
     # Pair verified GT canonical output against the model's real on-policy failure mode.
     gt_clean = (gt_text or "").strip()
     if allow_gt_rescue and gt_clean and gt_clean != worst_text:
-        gt_sc = score_verifiable_rollout(worst_sc.task_kind, gt_clean, gt_clean)
+        gt_sc = score_verifiable_rollout(
+            worst_sc.task_kind, gt_clean, gt_clean, recall_deficit_weight=recall_deficit_weight
+        )
         gt_gap = max(gt_sc.combined_raw - worst_sc.combined_raw, gt_sc.r_strict - worst_sc.r_strict)
         if gt_gap >= min_margin or has_loop_contrast:
             return MinedPair(
