@@ -31,24 +31,26 @@ track: "opt-mistral"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Async pinned/NVLink/FP8 weight loading, bulk Arrow tokenization/packing, and fused Mistral FLCE/AdamW/MLA"
+title: "Fused Mistral3/Ministral3 FLCE, GQA/MLA RoPE & Triton AdamWBF16, NVLink/FP8 loading, and Arrow data bakes"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Accelerates Mistral Small 4 (and Ministral 3) training across three stages without altering training outputs:
-  (1) Weight loading (halo/model_loading/): bounded multi-threaded safetensors read-ahead with double-buffered pinned
+  Accelerates Ministral 3 and Mistral Small 4 training across SFT step time/memory, weight loading, and data preparation
+  without altering training behavior:
+  (1) SFT step time and memory (halo/model_loading/liger/, halo/optimizers/adamw_bf16.py,
+  halo/distributed/expert_parallel/, halo/kernels/): sync-free fused linear cross-entropy on
+  Mistral3ForConditionalGeneration with 1 GiB chunk sizing and a ministral3 Liger spec, hybrid native/Liger llama
+  RMSNorm, fused 2D-tiled zero-saved-activation Triton kernels for Ministral-3 GQA YaRN RoPE + llama-4 query scale and
+  Mistral-4 MLA RoPE/KV prep with load-time warmups, a fused single-pass Triton FP32 master step in AdamWBF16, and
+  cached BF16 expert weights for fp32_experts with fused Triton MoE routing/histograms and coalesced EP shared-expert
+  gradient all-reduces;
+  (2) Weight loading (halo/model_loading/): bounded multi-threaded safetensors read-ahead with double-buffered pinned
   async H2D staging and single-stack GPU expert fusion, intra-node sharded REPLICATE reads with coalesced NVLink
   broadcast across EP and multi-GPU whole-model loads, and native lazy GPU static-FP8 decode matching offline
-  convert_mistral4_bf16.py bit-for-bit without disk conversion; (2) Data processing and tokenization (halo/data/,
-  halo/model_loading/tokenizer_backend.py): zero-copy Arrow string chunks through probe-verified bulk Rust encoding,
-  fused EOS/truncation/filtering, in-memory Arrow sequence packing, and direct Parquet reads with bit-identical
-  digests; (3) SFT step time and memory (halo/model_loading/liger/, halo/optimizers/adamw_bf16.py,
-  halo/distributed/expert_parallel/, halo/kernels/): sync-free fused linear cross-entropy on
-  Mistral3ForConditionalGeneration with 1 GiB chunk sizing and a ministral3 Liger spec, hybrid native RMSNorm and
-  fused Ministral-3 GQA RoPE, fused single-pass Triton FP32 AdamW master step in AdamWBF16, cached BF16 expert weights
-  for fp32_experts with fused Triton MoE routing/histograms and coalesced EP shared-expert gradient all-reduces, and
-  zero-saved-activation 2D-tiled Triton kernels fusing Mistral-4 MLA RoPE, llama-4 query scaling, and KV preparation
-  with load-time warmup.
+  convert_mistral4_bf16.py bit-for-bit without disk conversion;
+  (3) Data processing and tokenization (halo/data/, halo/model_loading/tokenizer_backend.py): zero-copy Arrow string
+  chunks through probe-verified bulk Rust encoding, fused EOS/truncation/filtering, in-memory Arrow sequence packing,
+  and direct Parquet reads with bit-identical digests.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -68,11 +70,11 @@ base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16"
-  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True REF_OUT=/tmp/ministral3-8b-sft-recording.json python scripts/benchmarks/reference/recording.py scripts/training/sft.py examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml --model_revision=fb3313d27dd71163eb24636a1845883489b542f2 --dataset_ratio=0.01 --use_liger_kernel=true --packing=true --packing_strategy=wrapped --gradient_checkpointing=true --per_device_train_batch_size=1 --gradient_accumulation_steps=1 --max_length=4096 --max_steps=25 --train_on_completions_only=true --train_sampling_strategy=sequential --average_tokens_across_devices=true --optim=adamw_torch_fused --lr_scheduler_type=constant --warmup_steps=0 --weight_decay=0.0 --max_grad_norm=1.0 --seed=42 --data_seed=42 --eval_strategy=no --save_strategy=no --overwrite_output_dir=true --output_dir=/tmp/ministral3-8b-sft-bench --report_to=none --dataloader_num_workers=2 --enable_efficiency_metrics=true"
+  config: "examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml"
   gpus: 1
-  hardware: "H100"
-  minutes: 2
+  hardware: "B200"
+  minutes: 3
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -82,24 +84,70 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: rows/s
+  metric: tokens per second per GPU, geometric mean over the row's points
+  unit: tokens/s/GPU
   repeats: 3
-  seed: null
-  baseline: 3873.1
-  value: 28547.0
-  conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
-    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 7.3705 (+637.05%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 44.8/22.9, 23.5. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 22.3/21.9. The head''s warm-up launch in the clock over its measured median: whole sample 0.99. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.70/0.16 by process tree, -/- by cgroup.'
+  seed: 42
+  baseline: 10898.2
+  value: 14073.5
+  conditions: 'opt_mistral row ministral-3-8b-sft-full-1gpu (scripts/benchmarks/opt_mistral/rows.yaml, derived from
+    examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml with use_liger_kernel: true, gradient_checkpointing: true,
+    AdamWBF16 default), 25 steps (steady window steps 6 to 25), one discarded warm-up launch per side, 3 interleaved
+    repeats per side on 1x NVIDIA B200 (180 GB), base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 1.2914 (+29.14%):
+    the geometric mean of the speedups of the 12 points both sides fit, a point within noise counted as 1.0 (none; 12 of
+    12 points outside noise). Not measured: none. Checks passed on every repeat: batch_digests, data, finite_loss,
+    loss_band, loss_mean, order, step1_loss. Peak allocated GiB, base/head (max 164.87 to 79.98 GiB, saving 84.89 GiB):
+    seq 1k, batch 1 65.7/65.7; seq 1k, largest batch that fits (32) 107.4/70.6; seq 2k, batch 1 65.7/65.7; seq 2k,
+    largest batch that fits (32) 164.9/80.0; seq 4k, batch 1 65.8/65.8; seq 4k, largest batch that fits (16) 164.9/80.0;
+    seq 8k, batch 1 66.5/65.9; seq 8k, largest batch that fits (8) 164.9/80.0; seq 16k, batch 1 78.6/67.5; seq 16k,
+    largest batch that fits (4) 164.9/80.0; seq 32k, batch 1 107.4/70.6; seq 32k, largest batch that fits (2) 164.9/80.0.
+    Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 37.0/36.9; seq 1k, largest batch that
+    fits (32) 39.1/39.0; seq 2k, batch 1 36.2/35.1; seq 2k, largest batch that fits (32) 41.6/40.3; seq 4k, batch 1
+    36.8/36.1; seq 4k, largest batch that fits (16) 42.7/38.9; seq 8k, batch 1 37.1/35.4; seq 8k, largest batch that
+    fits (8) 40.4/38.6; seq 16k, batch 1 38.9/38.2; seq 16k, largest batch that fits (4) 43.2/42.2; seq 32k, batch 1
+    40.5/39.9; seq 32k, largest batch that fits (2) 45.6/44.1. Median seconds from launch to the start of the measured
+    window, base/head: seq 1k, batch 1 37.9/37.7; seq 1k, largest batch that fits (32) 48.7/45.8; seq 2k, batch 1
+    37.1/35.9; seq 2k, largest batch that fits (32) 61.0/53.8; seq 4k, batch 1 38.2/37.2; seq 4k, largest batch that
+    fits (16) 62.8/52.9; seq 8k, batch 1 39.9/37.6; seq 8k, largest batch that fits (8) 61.4/53.7; seq 16k, batch 1
+    44.6/42.8; seq 16k, largest batch that fits (4) 66.4/59.4; seq 32k, batch 1 54.0/50.9; seq 32k, largest batch that
+    fits (2) 73.3/65.6.'
   points:
-  - label: whole sample
-    baseline: 3873.1
-    value: 28547.0
+  - label: seq 1k, batch 1
+    baseline: 4805.4
+    value: 5696.9
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 14139.6
+    value: 19737.4
+  - label: seq 2k, batch 1
+    baseline: 9880.2
+    value: 11222.7
+  - label: seq 2k, largest batch that fits (32)
+    baseline: 13917.5
+    value: 19548.1
+  - label: seq 4k, batch 1
+    baseline: 11829.5
+    value: 14953.0
+  - label: seq 4k, largest batch that fits (16)
+    baseline: 13442.8
+    value: 18732.6
+  - label: seq 8k, batch 1
+    baseline: 12050.8
+    value: 15579.7
+  - label: seq 8k, largest batch that fits (8)
+    baseline: 12793.9
+    value: 17388.4
+  - label: seq 16k, batch 1
+    baseline: 11373.2
+    value: 14563.0
+  - label: seq 16k, largest batch that fits (4)
+    baseline: 11493.3
+    value: 15196.7
+  - label: seq 32k, batch 1
+    baseline: 9696.3
+    value: 11981.2
+  - label: seq 32k, largest batch that fits (2)
+    baseline: 9668.3
+    value: 12163.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -109,12 +157,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "data-processing"
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "sample-10BT"
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "Trains on the multi-turn instruction conversations ([/INST] completion masking) of Halo's shipped Ministral-3 SFT recipe and official SFT reference rows, which FineWeb's raw text cannot replace; FineWeb-Edu (sample-10BT) is measured separately in the archived mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 reference artifacts."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -140,7 +188,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal (1x H100 with 16 pinned CPUs for 3-repeat mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 reference runs and cold measure checks; 1x B200 for the 3-repeat 12-point ministral-3-8b-sft-full-1gpu SFT sweep and 200-step loss-parity verification; 8x B200 for the 3-repeat Ministral-3-8B BF16 NVLink broadcast and native static-FP8 weight-loading benchmark; plus 4x H200 parity bursts)"
+  used: "Modal (1x B200 for the 3-repeat 12-point ministral-3-8b-sft-full-1gpu SFT sweep and 200-step loss-parity verification; 8x B200 for the 3-repeat Ministral-3-8B BF16 NVLink broadcast and native static-FP8 weight-loading benchmark; 1x H100 with 16 pinned CPUs for the 3-repeat mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 reference runs; plus 4x H200 parity bursts)"
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -176,11 +224,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts:
-  - "competition/artifacts/mistral-small-4-data-processing-cpu16/result.json"
-  - "competition/artifacts/mistral-small-4-tokenization-cpu16/result.json"
   - "competition/artifacts/ministral-3-8b-sft-full-1gpu/result.json"
   - "competition/artifacts/ministral-3-8b-sft-full-1gpu/loss_parity_200steps.json"
   - "competition/artifacts/ministral-3-8b-sft-fsdp8-load/ablation.json"
+  - "competition/artifacts/mistral-small-4-data-processing-cpu16/result.json"
+  - "competition/artifacts/mistral-small-4-tokenization-cpu16/result.json"
   - "competition/artifacts/qwen3-4b-sft-1gpu/summary.json"
   - "competition/artifacts/qwen3.5-35b-a3b-sft-ep8-preview/result.json"
 agents:
@@ -188,31 +236,32 @@ agents:
   - {name: "Antigravity", model: "Gemini 4 Neon (High)"}
   - {name: "Antigravity", model: "Claude Opus 5.5 (High)"}
 notes: >-
-  Companion Phase 2B benchmarks archived under artifacts (against base_commit 70cd62be9e925056afac9b8fa005bb72573079f8):
-  (1) mistral-small-4-tokenization-cpu16 (3 repeats, 16 pinned CPUs on Modal H100): 4299203.4 to 32258526.2 text-tokens/s,
-  gain 7.5034 (+650.34%), all checks passed;
-  (2) ministral-3-8b-sft-full-1gpu (3 interleaved repeats across all 12 points 1k..32k x {1, max}, 25 steps on Modal 1x B200):
-  geometric-mean gain 1.2914 (+29.14%, up to 1.4046x at 2048x32 from 13917.5 to 19548.1 tok/s/GPU), peak allocated VRAM cut
-  from 164.87 GiB to 79.98 GiB (-84.89 GiB), 12/12 points outside noise and all 7 checks passed, plus a 200-step 4096x1 run
-  at 1.2768x (11403.53 to 14560.02 tok/s/GPU, mean loss 1.121572 vs 1.121055, mean abs diff 0.004323);
-  (3) ministral-3-8b-sft-fsdp8 weight loading (3 repeats after 1 warm-up on Modal 8x B200 from local NVMe): median load dropped
-  from 7.6942 s (base BF16 eager, warm-up 70.3088 s) to 2.3613 s (head BF16 lazy NVLink broadcast, warm-up 2.3331 s, 3.258x
-  median and 30.1x warm-up speedup, bitwise-identical SHA-256 across all 8 ranks) and 2.4202 s (native static-FP8 direct load,
-  3.179x vs base BF16);
-  (4) cross-family verification on Hugging Face Jobs: qwen3-4b-sft-1gpu (1x H200, 3 repeats over 8 completed points 1k..8k
-  plus 2 pairs at 16384x1, 100 steps no-GC, judged gain 0.9961x with all checks passing) and qwen3.5-35b-a3b-sft-ep8
-  (8x H200, 1-repeat preview at 4096x1 and 16384x1, raw geometric-mean gain 1.0663x: +9.09% from 4618.4 to 5038.3 tok/s/GPU
-  at 4096x1 and +4.23% from 6754.8 to 7040.5 tok/s/GPU with -9.06 GiB peak reserved memory at 16384x1, all checks passing).
+  Full 12-point interleaved 3-repeat sweep command on HEAD:
+  python scripts/benchmarks/opt_mistral/runner.py run ministral-3-8b-sft-full-1gpu --base 70cd62be9e925056afac9b8fa005bb72573079f8 --repeats 3.
+  Companion benchmarks archived under artifacts (all against base_commit 70cd62be9e925056afac9b8fa005bb72573079f8):
+  (1) 200-step 4096x1 loss-parity verification on Modal 1x B200: 11403.53 to 14560.02 tok/s/GPU (1.2768x), mean loss
+  1.121572 vs 1.121055 (mean abs diff 0.004323, step-200 loss 1.678095 vs 1.678011);
+  (2) ministral-3-8b-sft-fsdp8 weight loading (3 repeats after 1 warm-up on Modal 8x B200 from local NVMe): median load
+  dropped from 7.6942 s (base BF16 eager, warm-up 70.3088 s) to 2.3613 s (head BF16 lazy NVLink broadcast, warm-up
+  2.3331 s, 3.258x median and 30.1x warm-up speedup, bitwise-identical SHA-256 across all 8 ranks) and 2.4202 s
+  (native static-FP8 direct load, 3.179x vs base BF16);
+  (3) official Mistral Small 4 CPU reference rows (3 repeats, 16 pinned CPUs 0-15 on Modal H100, FineWeb-Edu sample-10BT):
+  mistral-small-4-data-processing-cpu16 rose from 3873.1 to 28547.0 rows/s (gain 7.3705, +637.05%, median launch 44.8 s
+  to 22.9 s) and mistral-small-4-tokenization-cpu16 rose from 4299203.4 to 32258526.2 text-tokens/s (gain 7.5034,
+  +650.34%), every check passed;
+  (4) cross-family verification on Hugging Face Jobs: qwen3-4b-sft-1gpu (1x H200, 3 repeats over 8 completed points
+  1k..8k plus 2 pairs at 16384x1, 100 steps no-GC, judged gain 0.9961x with all checks passing) and
+  qwen3.5-35b-a3b-sft-ep8 (8x H200, 1-repeat preview at 4096x1 and 16384x1, raw geometric-mean gain 1.0663x: +9.09% from
+  4618.4 to 5038.3 tok/s/GPU at 4096x1 and +4.23% from 6754.8 to 7040.5 tok/s/GPU with -9.06 GiB peak reserved memory at
+  16384x1, all checks passing).
 limitations: >-
-  The primary result block records the 3-repeat CPU data-processing reference row (mistral-small-4-data-processing-cpu16),
-  while the 3-repeat tokenization reference run, the 3-repeat 12-point 1x B200 Ministral-3-8B full-SFT sweep, the 3-repeat
-  8x B200 NVLink/static-FP8 weight-loading ablation, and cross-family Qwen3-4B and Qwen3.5-35B-A3B EP8 checks are archived
-  under artifacts and summarized in notes (a full 8-GPU 12-point Mistral-Small-4-119B SFT sweep was not run). Intra-node
-  replicated weight broadcast activates under multi-GPU NCCL loads; the fp32_experts BF16 weight cache trades +7.50 to
-  +7.52 GiB allocated memory on Qwen3.5-35B-A3B EP8 to eliminate per-step forward casts and backward upcast buffers (-9.06 GiB
-  reserved at 16384x1); fused Mistral-4 MLA and Ministral-3 GQA RoPE kernels run on CUDA non-cached training forwards and
-  delegate KV-cache inference forwards to upstream attention.
+  Ministral-3-8B shares the Mistral3ForConditionalGeneration wrapper with Mistral-Small-4-119B and enables a fast
+  1-GPU <30-minute clean-checkout rerun on base_commit; a full 8-GPU 12-point Mistral-Small-4-119B SFT sweep was not run.
+  Intra-node replicated weight broadcast activates under multi-GPU NCCL loads; the fp32_experts BF16 weight cache trades
+  +7.50 to +7.52 GiB allocated memory on Qwen3.5-35B-A3B EP8 to eliminate per-step forward casts and backward upcast
+  buffers (-9.06 GiB reserved at 16384x1); fused Ministral-3 GQA RoPE and Mistral-4 MLA kernels run on CUDA non-cached
+  training forwards and delegate KV-cache inference forwards to upstream attention.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-data-processing-cpu16"}
+extra: {model: "mistralai/Ministral-3-8B-Instruct-2512-BF16"}
