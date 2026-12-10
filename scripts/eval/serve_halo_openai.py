@@ -25,6 +25,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from transformers import AutoProcessor
 
+from halo.data.vlm_render import configure_gemma4_dynamic_soft_tokens, parse_soft_token_range
 from halo.env import env_pinned, env_str
 from halo.log import configure_cli_logging
 from halo.model_loading.dtype import DTYPE_BY_NAME
@@ -62,6 +63,7 @@ def load_halo_vlm(
     attn_implementation: str,
     trust_remote_code: bool,
     adapter_dir: str | None,
+    bolt_soft_token_range: str | tuple[int, int] | None = None,
 ) -> tuple[torch.nn.Module, Any, str]:
     """Load and finalize a Halo-compatible VLM checkpoint and its processor for inference."""
     dtype = DTYPE_BY_NAME[dtype_name]
@@ -77,7 +79,10 @@ def load_halo_vlm(
     with env_pinned("HALO_FLEX_SLIDING", "0") if disable_flex_sliding else nullcontext():
         resolved_attn = apply_family_patches(config, chosen_attn)
         load_attn: Any = resolved_attn
-        if getattr(config, "audio_config", None) is not None and "gemma4" in str(getattr(config, "model_type", "")).lower():
+        if (
+            getattr(config, "audio_config", None) is not None
+            and "gemma4" in str(getattr(config, "model_type", "")).lower()
+        ):
             # Gemma4AudioModel only supports eager attention; keep fast SDPA/flex on text + vision towers.
             load_attn = {
                 "": str(resolved_attn or chosen_attn),
@@ -102,9 +107,7 @@ def load_halo_vlm(
     model.eval()
 
     processor_src = (
-        adapter_dir
-        if adapter_dir and os.path.isfile(os.path.join(adapter_dir, "processor_config.json"))
-        else model_id
+        adapter_dir if adapter_dir and os.path.isfile(os.path.join(adapter_dir, "processor_config.json")) else model_id
     )
     processor = AutoProcessor.from_pretrained(
         processor_src,
@@ -118,6 +121,13 @@ def load_halo_vlm(
     image_processor = getattr(processor, "image_processor", None)
     if image_processor is not None and hasattr(image_processor, "do_pad") and image_processor.do_pad is None:
         image_processor.do_pad = True
+    parsed_range = (
+        bolt_soft_token_range
+        if isinstance(bolt_soft_token_range, tuple)
+        else parse_soft_token_range(bolt_soft_token_range)
+    )
+    if parsed_range is not None:
+        configure_gemma4_dynamic_soft_tokens(processor, parsed_range)
     return model, processor, str(resolved_attn or chosen_attn)
 
 
@@ -267,9 +277,7 @@ class HaloInferenceEngine:
             return str(self.processor.apply_chat_template(job.messages, **kwargs))
         except TypeError:
             # Some chat templates reject unrecognized kwargs; retry with base signature.
-            return str(
-                self.processor.apply_chat_template(job.messages, add_generation_prompt=True, tokenize=False)
-            )
+            return str(self.processor.apply_chat_template(job.messages, add_generation_prompt=True, tokenize=False))
 
     def _run_batch(self, batch: list[GenerationJob]) -> list[dict[str, Any]]:
         first = batch[0]
@@ -329,7 +337,10 @@ class HaloInferenceEngine:
         prompt_padded_len = int(moved["input_ids"].shape[1])
         pad_id = self.tokenizer.pad_token_id
         eos_set: set[int] = set()
-        for src in (self.tokenizer.eos_token_id, getattr(getattr(self.model, "generation_config", None), "eos_token_id", None)):
+        for src in (
+            self.tokenizer.eos_token_id,
+            getattr(getattr(self.model, "generation_config", None), "eos_token_id", None),
+        ):
             if isinstance(src, (list, tuple, set)):
                 eos_set.update(int(x) for x in src if x is not None)
             elif src is not None:
@@ -386,7 +397,9 @@ class HaloInferenceEngine:
             cont_moved: dict[str, Any] = {}
             for key, val in cont_inputs.items():
                 if isinstance(val, torch.Tensor):
-                    cont_moved[key] = val.to(device=device, dtype=model_dtype) if val.is_floating_point() else val.to(device)
+                    cont_moved[key] = (
+                        val.to(device=device, dtype=model_dtype) if val.is_floating_point() else val.to(device)
+                    )
                 else:
                     cont_moved[key] = val
             p2_kwargs = dict(gen_kwargs)
@@ -551,6 +564,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add_trust_remote_code_arg(parser, default=False)
     parser.add_argument("--adapter_dir", type=str, default=None, help="Optional PEFT adapter to merge on load.")
     parser.add_argument(
+        "--bolt_soft_token_range",
+        type=str,
+        default=None,
+        help="Optional Gemma-4 / Bolt dynamic soft-token range 'MIN,MAX' (e.g. '70,1120' or '280,1120').",
+    )
+    parser.add_argument(
         "--attn_implementation",
         type=str,
         default="auto",
@@ -578,6 +597,7 @@ def main(argv: list[str] | None = None) -> None:
         attn_implementation=args.attn_implementation,
         trust_remote_code=args.trust_remote_code,
         adapter_dir=args.adapter_dir,
+        bolt_soft_token_range=args.bolt_soft_token_range,
     )
     logger.info("Loaded %s in %.1fs (attn=%s)", args.model_id, time.perf_counter() - t0, resolved_attn)
     engine = HaloInferenceEngine(

@@ -78,6 +78,8 @@ _EXPECTED = {
     "DPOScriptArguments": {
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "generate_eval_examples": "True",
@@ -95,6 +97,8 @@ _EXPECTED = {
     "KTOScriptArguments": {
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "completion_field": "'completion'",
@@ -148,6 +152,8 @@ _EXPECTED = {
     "RewardScriptArguments": {
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "images_field": "None",
@@ -155,6 +161,8 @@ _EXPECTED = {
     "SFTScriptArguments": {
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "allow_cross_document_linear_attention": "False",
@@ -183,6 +191,8 @@ _EXPECTED = {
     "SMPOScriptArguments": {
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "generate_eval_examples": "True",
@@ -197,6 +207,8 @@ _EXPECTED = {
         "klal_coef": "0.0",
         "klal_layers": "None",
         "klal_proj_dim": "256",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "presence_aux_coef": "0.0",
@@ -238,6 +250,8 @@ _EXPECTED = {
     "TeacherDistillScriptArguments": {
         "freeze_projector": "None",
         "freeze_vision_tower": "False",
+        "image_soft_token_jitter_prob": "0.0",
+        "image_soft_token_range": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "assistant_message_template": "None",

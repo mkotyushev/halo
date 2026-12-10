@@ -156,6 +156,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model_id", type=str, required=True, help="Local checkpoint dir or HF model ID.")
     parser.add_argument("--adapter_dir", type=str, default=None, help="Optional PEFT adapter dir merged on load.")
+    parser.add_argument(
+        "--bolt_soft_token_range",
+        type=str,
+        default=None,
+        help="Optional Gemma-4 / Bolt dynamic soft-token range 'MIN,MAX' (e.g. '280,1120') for rollout mining.",
+    )
     parser.add_argument("--source_dataset", type=str, required=True, help="Input save_to_disk HF DatasetDict dir.")
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory outside repo tree.")
     parser.add_argument(
@@ -166,20 +172,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="RLVR stage profile: 1 = anti-loop + GT-rescue (1024 dense toks); 2 = pure on-policy recall + @75 (1536 dense toks).",
     )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--num_sampled", type=int, default=None, help="Sampled rollouts per prompt (default: 3 for R1, 5 for R2).")
+    parser.add_argument(
+        "--num_sampled", type=int, default=None, help="Sampled rollouts per prompt (default: 3 for R1, 5 for R2)."
+    )
     parser.add_argument("--temperature", type=float, default=0.75)
     parser.add_argument("--top_p", type=float, default=0.95)
     parser.add_argument("--max_prompt_length", type=int, default=2560, help="Hard prompt token cap for SMPO collator.")
     parser.add_argument("--max_new_tokens_short", type=int, default=96)
     parser.add_argument("--max_new_tokens_medium", type=int, default=512)
-    parser.add_argument("--max_new_tokens_dense", type=int, default=None, help="Dense token cap (default: 1024 for R1, 1536 for R2).")
+    parser.add_argument(
+        "--max_new_tokens_dense", type=int, default=None, help="Dense token cap (default: 1024 for R1, 1536 for R2)."
+    )
     parser.add_argument("--batch_size_short", type=int, default=16)
     parser.add_argument("--batch_size_medium", type=int, default=8)
     parser.add_argument("--batch_size_dense", type=int, default=4)
-    parser.add_argument("--max_train_prompts", type=int, default=None, help="Optional cap on train prompts (smoke tests).")
-    parser.add_argument("--max_test_prompts", type=int, default=None, help="Optional cap on test prompts (smoke tests).")
-    parser.add_argument("--min_chosen_strict", type=float, default=None, help="Min chosen R_strict (default: 0.55 R1, 0.60 R2).")
-    parser.add_argument("--min_margin", type=float, default=None, help="Min pair reward margin (default: 0.08 R1, 0.06 R2).")
+    parser.add_argument(
+        "--max_train_prompts", type=int, default=None, help="Optional cap on train prompts (smoke tests)."
+    )
+    parser.add_argument(
+        "--max_test_prompts", type=int, default=None, help="Optional cap on test prompts (smoke tests)."
+    )
+    parser.add_argument(
+        "--min_chosen_strict", type=float, default=None, help="Min chosen R_strict (default: 0.55 R1, 0.60 R2)."
+    )
+    parser.add_argument(
+        "--min_margin", type=float, default=None, help="Min pair reward margin (default: 0.08 R1, 0.06 R2)."
+    )
     parser.add_argument(
         "--recall_deficit_weight",
         type=float,
@@ -403,7 +421,9 @@ def _generate_rollouts_for_split(
                     continue
                 rec = json.loads(line)
                 cached[int(rec["row_idx"])] = rec
-        logger.info("[%s] Resumed %d/%d cached rollout rows from %s", split_name, len(cached), len(indices), cache_path)
+        logger.info(
+            "[%s] Resumed %d/%d cached rollout rows from %s", split_name, len(cached), len(indices), cache_path
+        )
 
     remaining = [idx for idx in indices if idx not in cached]
     if not remaining:
@@ -660,10 +680,7 @@ def _build_smpo_split_from_rollouts(
             if isinstance(c, str):
                 parts = [{"type": "text", "text": c}]
             else:
-                parts = [
-                    {"type": p["type"], "text": p.get("text", "") if p["type"] == "text" else None}
-                    for p in c
-                ]
+                parts = [{"type": p["type"], "text": p.get("text", "") if p["type"] == "text" else None} for p in c]
             u_turns.append({"role": turn["role"], "content": parts})
         uniform_prompts.append(u_turns)
 
@@ -684,9 +701,7 @@ def _build_smpo_split_from_rollouts(
         "origin_counts": dict(origin_counts),
         "loop_or_dup_rejected_pairs": loop_rejected_count,
         "greedy_mean_r_strict": round(float(np.mean(greedy_strict_vals)), 4) if greedy_strict_vals else 0.0,
-        "greedy_loop_or_trunc_rate": round(
-            float(greedy_loop_count) / max(len(greedy_strict_vals), 1), 4
-        ),
+        "greedy_loop_or_trunc_rate": round(float(greedy_loop_count) / max(len(greedy_strict_vals), 1), 4),
         "mean_chosen_r_strict": round(float(np.mean(chosen_strict_vals)), 4) if chosen_strict_vals else 0.0,
         "mean_rejected_r_strict": round(float(np.mean(rejected_strict_vals)), 4) if rejected_strict_vals else 0.0,
         "mean_reward_gap": round(float(np.mean(gap_vals)), 4) if gap_vals else 0.0,
@@ -709,7 +724,10 @@ def main(argv: list[str] | None = None) -> None:
 
     active_train_quotas = ROUND2_TRAIN_QUOTAS if args.rl_round == 2 else ROUND1_TRAIN_QUOTAS
     train_indices = _select_stratified_indices(
-        src_ds["train"], active_train_quotas, seed=args.seed + (100 if args.rl_round == 2 else 0), max_total=args.max_train_prompts
+        src_ds["train"],
+        active_train_quotas,
+        seed=args.seed + (100 if args.rl_round == 2 else 0),
+        max_total=args.max_train_prompts,
     )
     test_indices = _select_stratified_indices(
         src_ds["test"], DEFAULT_TEST_QUOTAS, seed=args.seed + 1, max_total=args.max_test_prompts
@@ -726,7 +744,9 @@ def main(argv: list[str] | None = None) -> None:
         torch.manual_seed(args.seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(args.seed)
-        logger.info("Loading policy checkpoint from %s (%s, attn=%s)...", args.model_id, args.dtype, args.attn_implementation)
+        logger.info(
+            "Loading policy checkpoint from %s (%s, attn=%s)...", args.model_id, args.dtype, args.attn_implementation
+        )
         model, processor, _ = load_halo_vlm(
             args.model_id,
             revision=None,
@@ -734,6 +754,7 @@ def main(argv: list[str] | None = None) -> None:
             attn_implementation=args.attn_implementation,
             trust_remote_code=False,
             adapter_dir=args.adapter_dir,
+            bolt_soft_token_range=args.bolt_soft_token_range,
         )
         train_rollouts = _generate_rollouts_for_split(
             model, processor, src_ds["train"], train_indices, train_cache, split_name="train", args=args
@@ -775,6 +796,7 @@ def main(argv: list[str] | None = None) -> None:
         "generated_at": datetime.now(UTC).isoformat(),
         "model_id": args.model_id,
         "adapter_dir": args.adapter_dir,
+        "bolt_soft_token_range": args.bolt_soft_token_range,
         "rl_round": args.rl_round,
         "recall_deficit_weight": args.recall_deficit_weight,
         "source_dataset": args.source_dataset,

@@ -2,7 +2,9 @@
 """The image-run options of the scripts with a vision path: which parameters ``freeze_vision_tower`` holds on every
 composite, what ``min_pixels`` / ``max_pixels`` do to a real image processor, and what each refuses."""
 
+import copy
 import json
+import pickle
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +14,7 @@ from PIL import Image
 from transformers import Gemma4ImageProcessor, Qwen2VLImageProcessor
 
 from halo.configs.sft import SFTScriptArguments
-from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.data.vlm_render import apply_image_pixel_bounds, apply_image_soft_token_range, parse_soft_token_range
 from halo.entrypoints.data_setup import apply_vision_options
 from halo.models.introspection.module_tree import (
     backbone_with_layers,
@@ -201,6 +203,116 @@ def test_bounds_left_unset_touch_nothing():
     ],
 )
 def test_the_arguments_refuse_a_bad_bound(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        SFTScriptArguments(dataset=["dummy"], **overrides)
+
+
+def _gemma4_image(width: int, height: int) -> Image.Image:
+    return Image.fromarray((np.random.RandomState(0).rand(height, width, 3) * 255).astype("uint8"))
+
+
+def test_gemma4_dynamic_soft_token_range_clamps_and_pads_tightly():
+    stock = Gemma4ImageProcessor()
+    dyn_proc = SimpleNamespace(image_processor=Gemma4ImageProcessor(), image_seq_length=280)
+    apply_image_soft_token_range(dyn_proc, "280,1120")
+
+    small = _gemma4_image(400, 300)
+    medium = _gemma4_image(1008, 1008)
+    huge = _gemma4_image(2400, 2400)
+
+    out_small = dyn_proc.image_processor(images=[small], return_tensors="pt")
+    out_med = dyn_proc.image_processor(images=[medium], return_tensors="pt")
+    out_huge = dyn_proc.image_processor(images=[huge], return_tensors="pt")
+    out_mixed = dyn_proc.image_processor(images=[small, medium], return_tensors="pt")
+    out_stock = stock(images=[medium], return_tensors="pt")
+
+    assert out_small["num_soft_tokens_per_image"][0] <= 280
+    assert 350 <= out_med["num_soft_tokens_per_image"][0] <= 460
+    assert 1000 <= out_huge["num_soft_tokens_per_image"][0] <= 1120
+    # Tight per-batch padding: mixed batch pads to medium (~441*9), far below ceiling 1120*9=10080.
+    assert out_mixed["pixel_values"].shape[1] == out_med["pixel_values"].shape[1]
+    assert out_mixed["pixel_values"].shape[1] < 1120 * 9
+    # Unconfigured Gemma4ImageProcessor keeps stock 280 behavior untouched.
+    assert out_stock["num_soft_tokens_per_image"][0] <= 280
+    assert out_stock["pixel_values"].shape[1] == 280 * 9
+
+
+def test_gemma4_dynamic_soft_token_jitter_runs_only_in_training_mode():
+    model = torch.nn.Linear(2, 2)
+    dyn_proc = SimpleNamespace(image_processor=Gemma4ImageProcessor(), image_seq_length=280)
+    apply_image_soft_token_range(dyn_proc, "280,1120", jitter_prob=1.0, model=model)
+    small = _gemma4_image(640, 480)
+
+    torch.manual_seed(0)
+    model.train()
+    train_toks = [
+        int(dyn_proc.image_processor(images=[small], return_tensors="pt")["num_soft_tokens_per_image"][0])
+        for _ in range(16)
+    ]
+    assert max(train_toks) > 560, f"Expected training scale jitter to visit >560 tokens, got {train_toks}"
+    assert len(set(train_toks)) > 3
+
+    model.eval()
+    eval_toks = [
+        int(dyn_proc.image_processor(images=[small], return_tensors="pt")["num_soft_tokens_per_image"][0])
+        for _ in range(6)
+    ]
+    assert len(set(eval_toks)) == 1
+    assert eval_toks[0] <= 280
+
+
+def test_gemma4_dynamic_soft_token_save_reload_and_pickle(tmp_path):
+    model = torch.nn.Linear(2, 2)
+    model.train()
+    dyn_proc = SimpleNamespace(image_processor=Gemma4ImageProcessor(), image_seq_length=280)
+    apply_image_soft_token_range(dyn_proc, "280,1120", jitter_prob=0.25, model=model)
+
+    dyn_proc.image_processor.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "preprocessor_config.json").read_text())
+    assert saved["max_soft_tokens"] == 1120
+    assert "_halo_dynamic_spec" not in saved
+    reloaded = Gemma4ImageProcessor.from_pretrained(tmp_path)
+    assert reloaded.max_soft_tokens == 1120
+
+    cloned = copy.deepcopy(dyn_proc.image_processor)
+    unpickled = pickle.loads(pickle.dumps(dyn_proc.image_processor))
+    assert cloned._halo_dynamic_spec.is_training() is True
+    assert unpickled._halo_dynamic_spec.is_training() is True
+    model.eval()
+    unpickled_eval = pickle.loads(pickle.dumps(dyn_proc.image_processor))
+    assert unpickled_eval._halo_dynamic_spec.is_training() is False
+
+
+def test_gemma4_dynamic_soft_token_refusals():
+    with pytest.raises(ValueError, match="Gemma4ImageProcessor"):
+        apply_image_soft_token_range(_image_processing(), "280,1120")
+    with pytest.raises(ValueError, match="Gemma4ImageProcessor"):
+        apply_image_soft_token_range(SimpleNamespace(), "280,1120")
+    with pytest.raises(ValueError, match="text data path"):
+        apply_vision_options(
+            _options(image_soft_token_range="280,1120", image_soft_token_jitter_prob=0.0),
+            None,
+            _no_adapters(),
+            None,
+            is_vlm=False,
+        )
+    assert parse_soft_token_range("280,1120") == (280, 1120)
+    assert parse_soft_token_range("560") == (560, 560)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"image_soft_token_range": "0,1120"}, "Invalid"),
+        ({"image_soft_token_range": "1120,280"}, "Invalid"),
+        ({"image_soft_token_range": "70,280,1120"}, "MIN,MAX"),
+        ({"image_soft_token_jitter_prob": -0.1}, "jitter_prob"),
+        ({"image_soft_token_jitter_prob": 1.5}, "jitter_prob"),
+        ({"image_soft_token_jitter_prob": 0.25}, "requires image_soft_token_range"),
+        ({"image_soft_token_range": "280,280", "image_soft_token_jitter_prob": 0.25}, "min < max"),
+    ],
+)
+def test_the_arguments_refuse_bad_soft_token_options(overrides, match):
     with pytest.raises(ValueError, match=match):
         SFTScriptArguments(dataset=["dummy"], **overrides)
 

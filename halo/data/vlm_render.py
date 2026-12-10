@@ -5,12 +5,18 @@ import base64
 import dataclasses
 import io
 import json
+import logging
+import math
+import weakref
 from typing import Any, NamedTuple, get_type_hints
 
+import torch
 from datasets import Features, Sequence, Value
 from datasets import Image as ImageFeature
 from datasets.utils.file_utils import is_local_path, xopen
 from PIL import ExifTags, Image
+from transformers.image_processing_utils import BatchFeature
+from transformers.models.gemma4 import image_processing_gemma4 as gemma4_image_proc
 
 from halo.data.chat_render import (
     has_open_final_assistant_turn,
@@ -25,6 +31,14 @@ from halo.data.conversation import (
     fold_system_into_conversation,
     reject_unsupported_media_parts,
 )
+
+logger = logging.getLogger(__name__)
+
+_CANONICAL_GEMMA4_SOFT_TOKENS = (70, 140, 280, 560, 1120)
+_GEMMA4_DYNAMIC_SPEC_ATTR = "_halo_dynamic_spec"
+_gemma4_orig_preprocess = None
+_gemma4_orig_to_dict = None
+
 
 # The per-image patch grid a processor emits beside ``pixel_values``: Qwen's (temporal, height, width), Nemotron's
 # (height, width).
@@ -151,6 +165,280 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
         shortest_edge=size.shortest_edge if min_pixels is None else min_pixels,
         longest_edge=size.longest_edge if max_pixels is None else max_pixels,
     )
+
+
+class _TrainingModeProbe:
+    """Weak reference to a model's ``training`` flag that snapshots to a bool across pickle/deepcopy."""
+
+    def __init__(self, model: Any | None = None, *, fallback: bool = False):
+        self._model_ref = weakref.ref(model) if model is not None else None
+        self._fallback = bool(fallback)
+
+    def __call__(self) -> bool:
+        if self._model_ref is None:
+            return self._fallback
+        model = self._model_ref()
+        return bool(model.training) if model is not None else self._fallback
+
+    def __getstate__(self) -> dict[str, bool]:
+        return {"fallback": self()}
+
+    def __setstate__(self, state: dict[str, bool]) -> None:
+        self._model_ref = None
+        self._fallback = bool(state.get("fallback", False))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_TrainingModeProbe":
+        return _TrainingModeProbe(None, fallback=self())
+
+
+@dataclasses.dataclass
+class _Gemma4DynamicSpec:
+    min_soft_tokens: int
+    max_soft_tokens: int
+    jitter_prob: float = 0.0
+    training_probe: _TrainingModeProbe = dataclasses.field(default_factory=_TrainingModeProbe)
+
+    def is_training(self) -> bool:
+        return bool(self.training_probe())
+
+
+def parse_soft_token_range(spec: str | tuple[int, int] | None) -> tuple[int, int] | None:
+    """Parse an optional ``'MIN,MAX'`` (or single ``'N'``) Gemma-4 soft-token range."""
+    if spec is None:
+        return None
+    if isinstance(spec, tuple):
+        if len(spec) != 2 or isinstance(spec[0], bool) or isinstance(spec[1], bool):
+            raise ValueError(f"Expected (min, max) int tuple for image_soft_token_range, got {spec!r}")
+        lo, hi = int(spec[0]), int(spec[1])
+        if lo <= 0 or hi < lo:
+            raise ValueError(f"Invalid image_soft_token_range [{lo}, {hi}] from {spec!r}")
+        return (lo, hi)
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.replace(":", ",").split(",") if p.strip()]
+    if len(parts) == 1:
+        val = int(parts[0])
+        if val <= 0:
+            raise ValueError(f"image_soft_token_range must be positive, got {spec!r}")
+        return (val, val)
+    if len(parts) != 2:
+        raise ValueError(f"Expected 'MIN,MAX' for image_soft_token_range (e.g. '280,1120'), got {spec!r}")
+    lo, hi = int(parts[0]), int(parts[1])
+    if lo <= 0 or hi < lo:
+        raise ValueError(f"Invalid image_soft_token_range [{lo}, {hi}] from {spec!r}")
+    return (lo, hi)
+
+
+def _canonical_export_soft_tokens(max_toks: int) -> int:
+    for val in _CANONICAL_GEMMA4_SOFT_TOKENS:
+        if val >= max_toks:
+            return val
+    return _CANONICAL_GEMMA4_SOFT_TOKENS[-1]
+
+
+def _gemma4_dynamic_to_dict(self_ip: Any) -> dict[str, Any]:
+    out = _gemma4_orig_to_dict(self_ip)
+    out.pop(_GEMMA4_DYNAMIC_SPEC_ATTR, None)
+    if "max_soft_tokens" in out and out["max_soft_tokens"] not in _CANONICAL_GEMMA4_SOFT_TOKENS:
+        out["max_soft_tokens"] = _canonical_export_soft_tokens(int(out["max_soft_tokens"]))
+    return out
+
+
+def _gemma4_dynamic_preprocess(
+    self_ip: Any,
+    images: list[torch.Tensor],
+    do_resize: bool,
+    resample: Any,
+    do_rescale: bool,
+    rescale_factor: float,
+    do_normalize: bool,
+    image_mean: Any,
+    image_std: Any,
+    return_tensors: Any,
+    patch_size: int | None = None,
+    max_soft_tokens: int | None = None,
+    pooling_kernel_size: int | None = None,
+    **kwargs: Any,
+):
+    spec: _Gemma4DynamicSpec | None = getattr(self_ip, _GEMMA4_DYNAMIC_SPEC_ATTR, None)
+    if spec is None or not images:
+        return _gemma4_orig_preprocess(
+            self_ip,
+            images,
+            do_resize,
+            resample,
+            do_rescale,
+            rescale_factor,
+            do_normalize,
+            image_mean,
+            image_std,
+            return_tensors,
+            patch_size=patch_size,
+            max_soft_tokens=max_soft_tokens,
+            pooling_kernel_size=pooling_kernel_size,
+            **kwargs,
+        )
+
+    p_size = int(patch_size or self_ip.patch_size)
+    pool_k = int(pooling_kernel_size or self_ip.pooling_kernel_size)
+    pool_sq = pool_k * pool_k
+    hi_toks = int(max_soft_tokens or spec.max_soft_tokens)
+    lo_toks = min(spec.min_soft_tokens, hi_toks)
+    floor_patches = lo_toks * pool_sq
+    ceil_patches = hi_toks * pool_sq
+
+    batch_target_patches: int | None = None
+    if (
+        spec.jitter_prob > 0.0
+        and lo_toks < hi_toks
+        and spec.is_training()
+        and float(torch.rand(()).item()) < spec.jitter_prob
+    ):
+        log_lo, log_hi = math.log(lo_toks), math.log(hi_toks)
+        sampled_toks = round(math.exp(log_lo + float(torch.rand(()).item()) * (log_hi - log_lo)))
+        sampled_toks = max(lo_toks, min(hi_toks, sampled_toks))
+        batch_target_patches = sampled_toks * pool_sq
+
+    raw_patches: list[torch.Tensor] = []
+    raw_positions: list[torch.Tensor] = []
+    num_soft_tokens_per_image: list[int] = []
+
+    for image in images:
+        if do_resize:
+            if batch_target_patches is not None:
+                eff_patches = batch_target_patches
+            else:
+                h, w = int(image.shape[-2]), int(image.shape[-1])
+                native_patches = max(1, math.ceil((h * w) / float(p_size * p_size)))
+                eff_patches = max(floor_patches, min(ceil_patches, native_patches))
+            image = self_ip.aspect_ratio_preserving_resize(
+                image=image,
+                patch_size=p_size,
+                max_patches=eff_patches,
+                pooling_kernel_size=pool_k,
+                resample=resample,
+            )
+
+        image = self_ip.rescale_and_normalize(image, do_rescale, rescale_factor, do_normalize, image_mean, image_std)
+
+        patch_height = int(image.shape[-2]) // p_size
+        patch_width = int(image.shape[-1]) // p_size
+        patches = gemma4_image_proc.convert_image_to_patches(image, p_size)
+        num_soft_tokens_per_image.append(int(patches.shape[0]) // pool_sq)
+
+        device = image.device
+        patch_grid = torch.meshgrid(
+            torch.arange(patch_width, device=device),
+            torch.arange(patch_height, device=device),
+            indexing="xy",
+        )
+        real_positions = torch.stack(patch_grid, dim=-1).reshape(patches.shape[0], 2)
+        raw_patches.append(patches)
+        raw_positions.append(real_positions)
+
+    batch_max_patches = max((int(p.shape[0]) for p in raw_patches), default=pool_sq)
+    if batch_max_patches % pool_sq != 0:
+        batch_max_patches = ((batch_max_patches + pool_sq - 1) // pool_sq) * pool_sq
+
+    padded_pixels: list[torch.Tensor] = []
+    padded_pos: list[torch.Tensor] = []
+    for patches, real_positions in zip(raw_patches, raw_positions, strict=True):
+        p_pad, pos_pad = gemma4_image_proc.pad_along_first_dim(patches, real_positions, batch_max_patches)
+        padded_pixels.append(p_pad)
+        padded_pos.append(pos_pad)
+
+    data = {
+        "pixel_values": torch.stack(padded_pixels, dim=0),
+        "image_position_ids": torch.stack(padded_pos, dim=0),
+        "num_soft_tokens_per_image": num_soft_tokens_per_image,
+    }
+    return BatchFeature(data=data, tensor_type=return_tensors)
+
+
+def _install_gemma4_dynamic_hooks() -> None:
+    global _gemma4_orig_preprocess, _gemma4_orig_to_dict
+    if _gemma4_orig_preprocess is None:
+        _gemma4_orig_preprocess = gemma4_image_proc.Gemma4ImageProcessor._preprocess
+        gemma4_image_proc.Gemma4ImageProcessor._preprocess = _gemma4_dynamic_preprocess
+    if _gemma4_orig_to_dict is None:
+        _gemma4_orig_to_dict = gemma4_image_proc.Gemma4ImageProcessor.to_dict
+        gemma4_image_proc.Gemma4ImageProcessor.to_dict = _gemma4_dynamic_to_dict
+
+
+def configure_gemma4_dynamic_soft_tokens(
+    processor: Any,
+    soft_token_range: str | tuple[int, int] | None,
+    *,
+    jitter_prob: float = 0.0,
+    model: Any | None = None,
+) -> tuple[int, int] | None:
+    """Configure per-image dynamic soft-token scaling ``[min_soft_tokens, max_soft_tokens]`` on a Gemma-4 processor.
+
+    Each image's native patch count is clamped to ``[min * pool^2, max * pool^2]`` with tight per-batch ViT patch
+    padding. When ``jitter_prob > 0`` and ``model.training`` is active, that fraction of micro-batches samples a
+    shared log-uniform soft-token target across ``[min, max]`` so training spans the full range while evaluation
+    remains deterministic. Class-level hooks keep ``save_pretrained`` and dataloader pickling clean."""
+    parsed = parse_soft_token_range(soft_token_range)
+    if parsed is None:
+        if jitter_prob > 0.0:
+            raise ValueError("image_soft_token_jitter_prob requires image_soft_token_range to be set.")
+        return None
+    if (
+        isinstance(jitter_prob, bool)
+        or not math.isfinite(float(jitter_prob))
+        or not (0.0 <= float(jitter_prob) <= 1.0)
+    ):
+        raise ValueError(f"image_soft_token_jitter_prob must be in [0.0, 1.0], got {jitter_prob!r}")
+    min_toks, max_toks = parsed
+    if float(jitter_prob) > 0.0 and min_toks >= max_toks:
+        raise ValueError(
+            f"image_soft_token_jitter_prob={jitter_prob} requires min < max in image_soft_token_range, got [{min_toks}, {max_toks}]."
+        )
+
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is None or type(image_processor).__name__ != "Gemma4ImageProcessor":
+        raise ValueError(
+            f"image_soft_token_range applies to Gemma4ImageProcessor, and {type(image_processor).__name__} resizes "
+            f"no such way, so it would ignore it. Drop image_soft_token_range for this model."
+        )
+
+    _install_gemma4_dynamic_hooks()
+    needed = set(gemma4_image_proc._SUPPORTED_SOFT_TOKENS) | {min_toks, max_toks}
+    if needed != set(gemma4_image_proc._SUPPORTED_SOFT_TOKENS):
+        gemma4_image_proc._SUPPORTED_SOFT_TOKENS = tuple(sorted(needed))
+
+    image_processor.max_soft_tokens = max_toks
+    if hasattr(processor, "image_seq_length"):
+        processor.image_seq_length = max_toks
+    setattr(
+        image_processor,
+        _GEMMA4_DYNAMIC_SPEC_ATTR,
+        _Gemma4DynamicSpec(
+            min_soft_tokens=min_toks,
+            max_soft_tokens=max_toks,
+            jitter_prob=float(jitter_prob),
+            training_probe=_TrainingModeProbe(model, fallback=False),
+        ),
+    )
+    logger.info(
+        "Configured Gemma4 dynamic soft-token range [%d, %d] (tight per-batch patch padding, train_jitter_prob=%.2f)",
+        min_toks,
+        max_toks,
+        float(jitter_prob),
+    )
+    return (min_toks, max_toks)
+
+
+def apply_image_soft_token_range(
+    processor: Any,
+    soft_token_range: str | tuple[int, int] | None,
+    *,
+    jitter_prob: float = 0.0,
+    model: Any | None = None,
+) -> tuple[int, int] | None:
+    """Apply ``image_soft_token_range`` / ``image_soft_token_jitter_prob`` on a loaded VLM processor."""
+    return configure_gemma4_dynamic_soft_tokens(processor, soft_token_range, jitter_prob=jitter_prob, model=model)
 
 
 def run_vlm_processor(processor, texts, row_images, **overrides):

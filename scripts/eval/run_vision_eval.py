@@ -259,6 +259,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Nucleus sampling top-p used when --temperature > 0 (default: %(default)s).",
     )
     parser.add_argument(
+        "--bolt_soft_token_range",
+        type=str,
+        default=None,
+        help="Optional Gemma-4 / Bolt dynamic soft-token range 'MIN,MAX' (e.g. '70,1120' or '280,1120').",
+    )
+    parser.add_argument(
         "--max_image_side",
         type=int,
         default=DEFAULT_MAX_IMAGE_SIDE,
@@ -328,6 +334,7 @@ def load_eval_model(
     attn_implementation: str,
     trust_remote_code: bool,
     adapter_dir: str | None,
+    bolt_soft_token_range: str | None = None,
 ) -> tuple[torch.nn.Module, Any]:
     """Load and finalize a VLM checkpoint (and optional PEFT adapter) through Halo's verified loader."""
     model, processor, _ = load_halo_vlm(
@@ -337,6 +344,7 @@ def load_eval_model(
         attn_implementation=attn_implementation,
         trust_remote_code=trust_remote_code,
         adapter_dir=adapter_dir,
+        bolt_soft_token_range=bolt_soft_token_range,
     )
     return model, processor
 
@@ -546,9 +554,7 @@ def _score_task(
         pred_boxes_per_query = [parse_boxes(pred.text) for pred in predictions]
         gt_boxes_per_query = [[] if item.metadata.get("is_absent") else list(item.target) for item in items]
         is_absent_per_query = [bool(item.metadata.get("is_absent")) for item in items]
-        summary, per_query = score_coco_det_dataset(
-            pred_boxes_per_query, gt_boxes_per_query, is_absent_per_query
-        )
+        summary, per_query = score_coco_det_dataset(pred_boxes_per_query, gt_boxes_per_query, is_absent_per_query)
         for item, pred, pred_boxes, gt_boxes, detail in zip(
             items, predictions, pred_boxes_per_query, gt_boxes_per_query, per_query, strict=True
         ):
@@ -862,7 +868,9 @@ def main(argv: list[str] | None = None) -> None:
     chat_template = ""
 
     if args.backend == "hf":
-        logger.info("Loading model %s via HF backend (dtype=%s, attn=%s)", args.model_id, args.dtype, args.attn_implementation)
+        logger.info(
+            "Loading model %s via HF backend (dtype=%s, attn=%s)", args.model_id, args.dtype, args.attn_implementation
+        )
         model, processor = load_eval_model(
             args.model_id,
             revision=args.revision,
@@ -870,6 +878,7 @@ def main(argv: list[str] | None = None) -> None:
             attn_implementation=args.attn_implementation,
             trust_remote_code=args.trust_remote_code,
             adapter_dir=args.adapter_dir,
+            bolt_soft_token_range=args.bolt_soft_token_range,
         )
         chat_template = str(getattr(processor, "chat_template", "") or "")
         thinking_policy = resolve_thinking_policy(
@@ -884,9 +893,7 @@ def main(argv: list[str] | None = None) -> None:
             args.thinking_mode,
             reasoning_effort=args.reasoning_effort,
         )
-        provider_order = tuple(
-            p.strip() for p in (args.provider_order or "").split(",") if p.strip()
-        )
+        provider_order = tuple(p.strip() for p in (args.provider_order or "").split(",") if p.strip())
         logger.info(
             "Using OpenAI-compatible backend: base=%s model=%s thinking=%s (family=%s, effort=%s)",
             args.api_base,
@@ -926,7 +933,9 @@ def main(argv: list[str] | None = None) -> None:
             if args.resume:
                 preds = _load_resumed_predictions(pred_path, items)
                 if preds is not None:
-                    logger.info("[seed=%d] %-16s reusing %d saved predictions from %s", seed, task, len(preds), pred_path)
+                    logger.info(
+                        "[seed=%d] %-16s reusing %d saved predictions from %s", seed, task, len(preds), pred_path
+                    )
 
             if preds is None:
                 is_text_only = all(not item.images for item in items)

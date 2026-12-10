@@ -47,6 +47,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument("--dtype", type=str, default="bfloat16", help="Compute dtype for the server.")
     parser.add_argument("--attn_implementation", type=str, default="auto", help="Attention backend for the server.")
     parser.add_argument("--adapter_dir", type=str, default=None, help="Optional PEFT adapter directory.")
+    parser.add_argument(
+        "--bolt_soft_token_range",
+        type=str,
+        default=None,
+        help="Optional Gemma-4 / Bolt dynamic soft-token range 'MIN,MAX' forwarded to server and eval metadata.",
+    )
     parser.add_argument("--trust_remote_code", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--max_batch_size", type=int, default=4, help="Server vision micro-batch size.")
     parser.add_argument("--max_text_batch_size", type=int, default=8, help="Server text micro-batch size.")
@@ -81,6 +87,9 @@ def main(argv: list[str] | None = None) -> None:
     ]
     if args.adapter_dir:
         server_cmd.extend(["--adapter_dir", args.adapter_dir])
+    if args.bolt_soft_token_range:
+        server_cmd.extend(["--bolt_soft_token_range", args.bolt_soft_token_range])
+        eval_passthrough = ["--bolt_soft_token_range", args.bolt_soft_token_range, *eval_passthrough]
     if args.trust_remote_code:
         server_cmd.append("--trust_remote_code")
 

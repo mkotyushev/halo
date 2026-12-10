@@ -1,0 +1,59 @@
+# SFT — NVIDIA Nemotron-3.5-Bolt-E4B-BF16 LM-only LoRA with [280, 1120] dynamic soft-token resolution + train jitter.
+# Native per-image soft-token clamping [280, 1120] (tight per-batch ViT padding) + 25% log-uniform multi-scale jitter
+# across [280, 1120] during training (eval remains deterministic native [280, 1120]).
+# Launch: torchrun --nproc_per_node=2 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16
+attn_implementation: sdpa             # required for Gemma-4 global_head_dim=512 (mem-efficient SDPA auto-forced)
+
+# --- Dynamic Vision Resolution ---
+image_soft_token_range: "280,1120"
+image_soft_token_jitter_prob: 0.25
+
+# --- Dataset ---
+dataset:
+  - /srv/fast/halo-data/bolt_100k_v2_dual/hf_dataset
+conversation_field: messages
+images_field: images
+remove_unused_columns: false
+
+# --- LoRA (LM-only: 258 projections across layers 0..41, zero Gemma4ClippableLinear exclusions) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 4        # effective batch = 32 on 2 GPUs
+num_train_epochs: 1.0
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 8.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 100
+weight_decay: 0.01
+
+# --- Sequence Length & Packing ---
+max_length: 6144
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-nemotron-bolt-e4b-grounding-dynres-lora
+eval_strategy: steps
+eval_steps: 650
+save_steps: 650
+save_total_limit: 8
+save_only_model: true
+
+# --- Logging ---
+logging_first_step: true
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- Tokens & chat template ---
+assistant_message_template: "<|turn>model\n"
+pad_token: <pad>

@@ -17,6 +17,7 @@ from halo.config_validation import (
     require_int,
 )
 from halo.configs.parser import is_null_string
+from halo.data.vlm_render import parse_soft_token_range
 from halo.env import torch_trace_dir
 from halo.model_loading.tokenizer_backend import TokenizerBackend
 from halo.models.moe.balancing import BalancingMode
@@ -499,12 +500,38 @@ class VisionTrainingArguments(ValidatedConfig):
             "the tokens each image costs. Exported with the processor."
         },
     )
+    image_soft_token_range: str | None = field(
+        default=None,
+        metadata={
+            "help": "Image run: Gemma-4 dynamic soft-token range 'MIN,MAX' (e.g. '280,1120') with tight per-batch "
+            "patch padding. Exported max_soft_tokens follows the upper bound."
+        },
+    )
+    image_soft_token_jitter_prob: float = field(
+        default=0.0,
+        metadata={
+            "help": "Image run: probability in [0, 1] of sampling a log-uniform soft-token target across "
+            "image_soft_token_range per training micro-batch (eval stays deterministic native clamping)."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
         require_int(type(self).__name__, ge=1, **present(min_pixels=self.min_pixels, max_pixels=self.max_pixels))
         if self.min_pixels is not None and self.max_pixels is not None and self.min_pixels > self.max_pixels:
             raise ValueError(f"min_pixels={self.min_pixels} is over max_pixels={self.max_pixels}.")
+        parsed_range = parse_soft_token_range(self.image_soft_token_range)
+        jitter = self.image_soft_token_jitter_prob
+        if isinstance(jitter, bool) or not isinstance(jitter, (int, float)) or not (0.0 <= float(jitter) <= 1.0):
+            raise ValueError(f"image_soft_token_jitter_prob must be in [0.0, 1.0], got {jitter!r}.")
+        if float(jitter) > 0.0:
+            if parsed_range is None:
+                raise ValueError("image_soft_token_jitter_prob requires image_soft_token_range to be set.")
+            if parsed_range[0] >= parsed_range[1]:
+                raise ValueError(
+                    f"image_soft_token_jitter_prob={jitter} requires min < max in image_soft_token_range, "
+                    f"got [{parsed_range[0]}, {parsed_range[1]}]."
+                )
 
 
 @dataclass

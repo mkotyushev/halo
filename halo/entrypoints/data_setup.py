@@ -38,7 +38,7 @@ from halo.data.sources.token_mix import (
 from halo.data.sources.token_shards import TokenShards, fetch_s3_token_folder
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS, dataset_declares_images_across_ranks, is_vlm_run_across_ranks
-from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.data.vlm_render import apply_image_pixel_bounds, apply_image_soft_token_range
 from halo.distributed.fsdp import fsdp2_param_groups
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import is_accelerate_fsdp_launch
@@ -372,6 +372,17 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
         if not is_vlm:
             raise ValueError("min_pixels / max_pixels bound images, and this run takes the text data path.")
         apply_image_pixel_bounds(processing_class, args.min_pixels, args.max_pixels)
+    soft_token_range = getattr(args, "image_soft_token_range", None)
+    soft_token_jitter_prob = float(getattr(args, "image_soft_token_jitter_prob", 0.0) or 0.0)
+    if soft_token_range is not None or soft_token_jitter_prob > 0.0:
+        if not is_vlm:
+            raise ValueError("image_soft_token_range bounds images, and this run takes the text data path.")
+        apply_image_soft_token_range(
+            processing_class,
+            soft_token_range,
+            jitter_prob=soft_token_jitter_prob,
+            model=model,
+        )
     explicit_freeze_projector = getattr(args, "freeze_projector", None)
     freeze_projector = args.freeze_vision_tower if explicit_freeze_projector is None else explicit_freeze_projector
     if args.freeze_vision_tower or freeze_projector:
