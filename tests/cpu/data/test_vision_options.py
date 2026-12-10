@@ -226,10 +226,13 @@ def test_gemma4_dynamic_soft_token_range_clamps_and_pads_tightly():
     out_mixed = dyn_proc.image_processor(images=[small, medium], return_tensors="pt")
     out_stock = stock(images=[medium], return_tensors="pt")
 
+    # Discrete bucket snapping: 400x300 -> 280, 1008x1008 (441 native) -> 560, 2400x2400 -> 1120.
+    stock_560 = Gemma4ImageProcessor(max_soft_tokens=560)(images=[medium], return_tensors="pt")
+    stock_1120 = Gemma4ImageProcessor(max_soft_tokens=1120)(images=[huge], return_tensors="pt")
     assert out_small["num_soft_tokens_per_image"][0] <= 280
-    assert 350 <= out_med["num_soft_tokens_per_image"][0] <= 460
-    assert 1000 <= out_huge["num_soft_tokens_per_image"][0] <= 1120
-    # Tight per-batch padding: mixed batch pads to medium (~441*9), far below ceiling 1120*9=10080.
+    assert out_med["num_soft_tokens_per_image"][0] == stock_560["num_soft_tokens_per_image"][0]
+    assert out_huge["num_soft_tokens_per_image"][0] == stock_1120["num_soft_tokens_per_image"][0]
+    # Tight per-batch padding: mixed batch pads to medium's 560-bucket grid (~529*9), far below 1120*9=10080.
     assert out_mixed["pixel_values"].shape[1] == out_med["pixel_values"].shape[1]
     assert out_mixed["pixel_values"].shape[1] < 1120 * 9
     # Unconfigured Gemma4ImageProcessor keeps stock 280 behavior untouched.
@@ -249,8 +252,21 @@ def test_gemma4_dynamic_soft_token_jitter_runs_only_in_training_mode():
         int(dyn_proc.image_processor(images=[small], return_tensors="pt")["num_soft_tokens_per_image"][0])
         for _ in range(16)
     ]
-    assert max(train_toks) > 560, f"Expected training scale jitter to visit >560 tokens, got {train_toks}"
-    assert len(set(train_toks)) > 3
+    # Discrete jitter visits only Gemma-4's pretrained buckets {280, 560, 1120} (exact stock grid parity).
+    valid_counts = {
+        int(
+            Gemma4ImageProcessor(max_soft_tokens=b)(images=[small], return_tensors="pt")["num_soft_tokens_per_image"][
+                0
+            ]
+        )
+        for b in (280, 560, 1120)
+    }
+    assert set(train_toks).issubset(valid_counts), (
+        f"Non-discrete token count emitted: {set(train_toks) - valid_counts}"
+    )
+    assert set(train_toks) == valid_counts, (
+        f"Expected training jitter to visit all 3 buckets {valid_counts}, got {set(train_toks)}"
+    )
 
     model.eval()
     eval_toks = [

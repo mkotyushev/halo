@@ -237,6 +237,28 @@ def _canonical_export_soft_tokens(max_toks: int) -> int:
     return _CANONICAL_GEMMA4_SOFT_TOKENS[-1]
 
 
+def _resolve_gemma4_buckets(lo_toks: int, hi_toks: int) -> tuple[int, ...]:
+    """Return Gemma-4's pretrained discrete soft-token budgets inside ``[lo_toks, hi_toks]``.
+    Gemma-4 injects <|image|> soft tokens as a flat 1D stream with no row-separator tokens, so X-coordinate readout
+    is calibrated exclusively on its discrete pretrained budgets (70, 140, 280, 560, 1120); intermediate continuous
+    patch budgets distort horizontal coordinates."""
+    buckets = tuple(b for b in _CANONICAL_GEMMA4_SOFT_TOKENS if lo_toks <= b <= hi_toks)
+    if not buckets:
+        raise ValueError(
+            f"image_soft_token_range=[{lo_toks}, {hi_toks}] contains none of Gemma-4's pretrained discrete "
+            f"soft-token buckets {_CANONICAL_GEMMA4_SOFT_TOKENS}."
+        )
+    return buckets
+
+
+def _snap_gemma4_bucket(native_toks: int, buckets: tuple[int, ...]) -> int:
+    """Smallest discrete bucket in ``buckets`` covering ``native_toks`` (or the ceiling bucket)."""
+    for b in buckets:
+        if b >= native_toks:
+            return b
+    return buckets[-1]
+
+
 def _gemma4_dynamic_to_dict(self_ip: Any) -> dict[str, Any]:
     out = _gemma4_orig_to_dict(self_ip)
     out.pop(_GEMMA4_DYNAMIC_SPEC_ATTR, None)
@@ -285,19 +307,16 @@ def _gemma4_dynamic_preprocess(
     pool_sq = pool_k * pool_k
     hi_toks = int(max_soft_tokens or spec.max_soft_tokens)
     lo_toks = min(spec.min_soft_tokens, hi_toks)
-    floor_patches = lo_toks * pool_sq
-    ceil_patches = hi_toks * pool_sq
+    buckets = _resolve_gemma4_buckets(lo_toks, hi_toks)
 
     batch_target_patches: int | None = None
     if (
         spec.jitter_prob > 0.0
-        and lo_toks < hi_toks
+        and len(buckets) > 1
         and spec.is_training()
         and float(torch.rand(()).item()) < spec.jitter_prob
     ):
-        log_lo, log_hi = math.log(lo_toks), math.log(hi_toks)
-        sampled_toks = round(math.exp(log_lo + float(torch.rand(()).item()) * (log_hi - log_lo)))
-        sampled_toks = max(lo_toks, min(hi_toks, sampled_toks))
+        sampled_toks = buckets[int(torch.randint(len(buckets), ()).item())]
         batch_target_patches = sampled_toks * pool_sq
 
     raw_patches: list[torch.Tensor] = []
@@ -310,8 +329,8 @@ def _gemma4_dynamic_preprocess(
                 eff_patches = batch_target_patches
             else:
                 h, w = int(image.shape[-2]), int(image.shape[-1])
-                native_patches = max(1, math.ceil((h * w) / float(p_size * p_size)))
-                eff_patches = max(floor_patches, min(ceil_patches, native_patches))
+                native_toks = max(1, math.ceil((h * w) / float(p_size * p_size * pool_sq)))
+                eff_patches = _snap_gemma4_bucket(native_toks, buckets) * pool_sq
             image = self_ip.aspect_ratio_preserving_resize(
                 image=image,
                 patch_size=p_size,
@@ -391,9 +410,11 @@ def configure_gemma4_dynamic_soft_tokens(
     ):
         raise ValueError(f"image_soft_token_jitter_prob must be in [0.0, 1.0], got {jitter_prob!r}")
     min_toks, max_toks = parsed
-    if float(jitter_prob) > 0.0 and min_toks >= max_toks:
+    buckets = _resolve_gemma4_buckets(min_toks, max_toks)
+    if float(jitter_prob) > 0.0 and len(buckets) < 2:
         raise ValueError(
-            f"image_soft_token_jitter_prob={jitter_prob} requires min < max in image_soft_token_range, got [{min_toks}, {max_toks}]."
+            f"image_soft_token_jitter_prob={jitter_prob} requires at least two discrete Gemma-4 buckets inside "
+            f"[{min_toks}, {max_toks}], got {buckets}."
         )
 
     image_processor = getattr(processor, "image_processor", None)
@@ -404,25 +425,24 @@ def configure_gemma4_dynamic_soft_tokens(
         )
 
     _install_gemma4_dynamic_hooks()
-    needed = set(gemma4_image_proc._SUPPORTED_SOFT_TOKENS) | {min_toks, max_toks}
-    if needed != set(gemma4_image_proc._SUPPORTED_SOFT_TOKENS):
-        gemma4_image_proc._SUPPORTED_SOFT_TOKENS = tuple(sorted(needed))
-
-    image_processor.max_soft_tokens = max_toks
+    snap_min, snap_max = buckets[0], buckets[-1]
+    image_processor.max_soft_tokens = snap_max
     if hasattr(processor, "image_seq_length"):
-        processor.image_seq_length = max_toks
+        processor.image_seq_length = snap_max
     setattr(
         image_processor,
         _GEMMA4_DYNAMIC_SPEC_ATTR,
         _Gemma4DynamicSpec(
-            min_soft_tokens=min_toks,
-            max_soft_tokens=max_toks,
+            min_soft_tokens=snap_min,
+            max_soft_tokens=snap_max,
             jitter_prob=float(jitter_prob),
             training_probe=_TrainingModeProbe(model, fallback=False),
         ),
     )
     logger.info(
-        "Configured Gemma4 dynamic soft-token range [%d, %d] (tight per-batch patch padding, train_jitter_prob=%.2f)",
+        "Configured Gemma4 discrete dynamic soft-token buckets %s from range [%d, %d] "
+        "(tight per-batch patch padding, train_jitter_prob=%.2f)",
+        buckets,
         min_toks,
         max_toks,
         float(jitter_prob),
