@@ -2,15 +2,19 @@
 freeze, the FSDP2 refusal of a batch holding no image), the pipeline-parallel refusal of a row holding a media
 placeholder the composite would replace, shared prepare steps and switches for TRL's dataset prep."""
 
+import io
 import logging
+import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
+import datasets as hf_datasets
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
+from PIL import Image
 from transformers import PreTrainedTokenizer
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -38,7 +42,7 @@ from halo.data.sources.token_mix import (
 from halo.data.sources.token_shards import TokenShards, fetch_s3_token_folder
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS, dataset_declares_images_across_ranks, is_vlm_run_across_ranks
-from halo.data.vlm_render import apply_image_pixel_bounds, apply_image_soft_token_range
+from halo.data.vlm_render import apply_image_pixel_bounds, apply_image_soft_token_range, parse_soft_token_range
 from halo.distributed.fsdp import fsdp2_param_groups
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import is_accelerate_fsdp_launch
@@ -46,6 +50,7 @@ from halo.log import RUN_LOG_DIR_NAME
 from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_patterns
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import wraps_in_peft_model
+from halo.model_loading.vlm_memory import install_vlm_fused_head_loss
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.module_tree import (
     backbone_with_layers,
@@ -383,6 +388,12 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
             jitter_prob=soft_token_jitter_prob,
             model=model,
         )
+    if getattr(args, "vlm_fused_head_loss", False):
+        if not is_vlm:
+            raise ValueError("vlm_fused_head_loss applies to VLM runs only.")
+        install_vlm_fused_head_loss(model)
+    if getattr(args, "offload_frozen_aux_modules", False) and not is_vlm:
+        raise ValueError("offload_frozen_aux_modules applies to VLM runs only.")
     explicit_freeze_projector = getattr(args, "freeze_projector", None)
     freeze_projector = args.freeze_vision_tower if explicit_freeze_projector is None else explicit_freeze_projector
     if args.freeze_vision_tower or freeze_projector:
@@ -711,6 +722,18 @@ def prepare_raw_vlm_split(
     )
     # The mapped columns are not model-forward kwargs, so HF's default remove_unused_columns=True would strip them.
     training_config.remove_unused_columns = False
+    train_split, eval_split = ds["train"], ds["test"]
+    if getattr(training_config, "train_sampling_strategy", None) == "group_by_length":
+        length_col = getattr(training_config, "length_column_name", "length") or "length"
+        soft_range = getattr(args, "image_soft_token_range", None)
+        if length_col not in train_split.column_names:
+            train_split = _attach_vlm_estimated_lengths(
+                train_split, length_col=length_col, soft_token_range=soft_range, num_proc=num_proc
+            )
+        if eval_split is not None and length_col not in eval_split.column_names:
+            eval_split = _attach_vlm_estimated_lengths(
+                eval_split, length_col=length_col, soft_token_range=soft_range, num_proc=num_proc
+            )
     collator = VLMDataCollator(
         processor,
         tokenizer,
@@ -720,7 +743,69 @@ def prepare_raw_vlm_split(
         model_config=model_config,
         generation_config=generation_config,
     )
-    return ds["train"], ds["test"], collator
+    return train_split, eval_split, collator
+
+
+def _image_header_soft_tokens(raw_img, min_tok: int, max_tok: int) -> int:
+    """Estimate Gemma-4 soft tokens from raw image header size without decoding pixels."""
+    try:
+        if isinstance(raw_img, dict):
+            raw_bytes = raw_img.get("bytes")
+            path = raw_img.get("path")
+            if raw_bytes is not None:
+                with Image.open(io.BytesIO(raw_bytes)) as im:
+                    w, h = im.size
+            elif path:
+                with Image.open(path) as im:
+                    w, h = im.size
+            else:
+                return min_tok
+        elif hasattr(raw_img, "size"):
+            w, h = raw_img.size
+        else:
+            return min_tok
+    except Exception:
+        return min_tok
+    raw_soft = math.ceil((w * h) / (16 * 16 * 9))
+    return max(min_tok, min(max_tok, raw_soft))
+
+
+def _attach_vlm_estimated_lengths(
+    split: Dataset,
+    *,
+    length_col: str,
+    soft_token_range: str | None,
+    num_proc: int,
+) -> Dataset:
+    """Attach a fast integer token-length estimate per raw VLM row for ``group_by_length`` batching.
+    Reads only image headers (``decode=False``) so 100k+ rows finish in seconds without decoding pixels."""
+    parsed = parse_soft_token_range(soft_token_range)
+    min_tok, max_tok = parsed if parsed is not None else (280, 280)
+
+    view_cols = [c for c in ("history", "images") if c in split.column_names]
+    view = split.select_columns(view_cols)
+    if "images" in view.column_names:
+        view = view.cast_column("images", hf_datasets.Sequence(hf_datasets.Image(decode=False)))
+
+    def estimate_batch(batch):
+        lengths = []
+        histories = batch["history"]
+        images_col = batch.get("images") or [() for _ in histories]
+        for history, imgs in zip(histories, images_col, strict=True):
+            chars = sum(len(str(msg.get("content", ""))) for msg in history)
+            img_toks = sum(_image_header_soft_tokens(im, min_tok, max_tok) for im in (imgs or ()))
+            lengths.append(max(1, chars // 4 + img_toks))
+        return {length_col: lengths}
+
+    scored = view.map(
+        estimate_batch,
+        batched=True,
+        batch_size=1024,
+        num_proc=num_proc,
+        remove_columns=view_cols,
+        desc=f"Estimating VLM sequence lengths ({length_col})",
+    )
+    return split.add_column(length_col, scored[length_col])
 
 
 def prepare_script_preference_data(

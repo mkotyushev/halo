@@ -514,6 +514,20 @@ class VisionTrainingArguments(ValidatedConfig):
             "image_soft_token_range per training micro-batch (eval stays deterministic native clamping)."
         },
     )
+    vlm_fused_head_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Image run: route supervised VLM forward passes through Halo's fused linear cross-entropy "
+            "(fused_head_ce_sum) instead of materializing [B, T, V] logits, preserving softcaps and token accuracy."
+        },
+    )
+    offload_frozen_aux_modules: bool = field(
+        default=False,
+        metadata={
+            "help": "Image run (single GPU): move frozen auxiliary tables (embed_tokens_per_layer) and unused "
+            "audio_tower/embed_audio modules to CPU after PEFT wrapping, keeping active training weights in BF16."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()

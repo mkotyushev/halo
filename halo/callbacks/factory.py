@@ -11,6 +11,7 @@ from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
+from halo.callbacks.vlm_memory import AuxModuleOffloadCallback, StopAfterStepsCallback
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
@@ -100,6 +101,11 @@ def build_run_callbacks(
                 memory_snapshot=args.profiler_record_memory_snapshot,
             )
         )
+    if getattr(args, "offload_frozen_aux_modules", False):
+        callbacks.append(AuxModuleOffloadCallback(model))
+    stop_after_steps = getattr(args, "stop_after_steps", None)
+    if stop_after_steps is not None:
+        callbacks.append(StopAfterStepsCallback(stop_after_steps))
     return callbacks
 
 

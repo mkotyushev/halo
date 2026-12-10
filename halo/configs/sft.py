@@ -11,6 +11,7 @@ from halo.config_validation import (
     present,
     reject_non_default_args,
     require_finite,
+    require_int,
     require_text,
 )
 from halo.configs.script_arguments import (
@@ -336,9 +337,17 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
+    stop_after_steps: int | None = field(
+        default=None,
+        metadata={
+            "help": "Stop cleanly after this many optimizer steps (saving a full resumable checkpoint and running "
+            "eval) without shortening the LR schedule horizon, for mid-run gates before --resume_from_checkpoint."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        require_int(type(self).__name__, ge=1, **present(stop_after_steps=self.stop_after_steps))
         if self.token_sources is None:
             return
         if self.train_on_completions_only:
