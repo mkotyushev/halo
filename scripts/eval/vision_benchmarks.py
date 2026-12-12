@@ -25,6 +25,11 @@ from scripts.eval.vision_metrics import (
 )
 
 DEFAULT_SAMPLING_SEED = 20261202
+
+
+def resolve_sampling_seed(seed: int) -> int:
+    """Map an evaluation seed to a dataset subsampling seed while keeping seed=42 bit-identical."""
+    return DEFAULT_SAMPLING_SEED if int(seed) == 42 else DEFAULT_SAMPLING_SEED + (int(seed) - 42)
 DEFAULT_MAX_IMAGE_SIDE = 1024
 RF_ODV2_DEFAULT_MAX_IMAGE_SIDE = 1540
 RF_ODV2_TASKS: tuple[str, ...] = ("rf_odv2_local", "rf_odv2_local_rot35")
@@ -250,10 +255,10 @@ def _detect_coco_xyxy(rows: list[dict[str, Any]]) -> bool:
     return xyxy_votes >= xywh_votes
 
 
-def load_refcoco_m(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_refcoco_m(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load clean referring-expression grounding items from ``moondream/refcoco-m``."""
     ds = load_dataset("moondream/refcoco-m", split="validation")
-    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    rng = random.Random(sampling_seed)
     indices = list(range(len(ds)))
     rng.shuffle(indices)
     items: list[EvalItem] = []
@@ -291,13 +296,13 @@ def load_refcoco_m(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> 
     return items
 
 
-def load_countbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_countbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load counting items from ``vikhyatk/CountBenchQA`` stratified by ground-truth count."""
     ds = load_dataset("vikhyatk/CountBenchQA", split="test")
     groups: dict[str, list[int]] = defaultdict(list)
     for idx, num in enumerate(ds["number"]):
         groups[str(int(num))].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(ds)))
+    chosen = _stratified_indices(groups, total=min(limit, len(ds, seed=sampling_seed)))
     items: list[EvalItem] = []
     for idx in chosen:
         row = ds[idx]
@@ -400,7 +405,7 @@ COCO_80_CLASSES: tuple[str, ...] = (
 )
 
 
-def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load held-out COCO-val2017 detection items (1 present + 1 absent distractor query per image)."""
     ds = load_dataset(
         "detection-datasets/coco",
@@ -409,7 +414,7 @@ def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
     )
     cat_feature = ds.features["objects"]["category"].feature
     cat_names: list[str] = list(getattr(cat_feature, "names", None) or COCO_80_CLASSES)
-    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    rng = random.Random(sampling_seed)
     indices = list(range(len(ds)))
     rng.shuffle(indices)
 
@@ -480,13 +485,13 @@ def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
     return items
 
 
-def load_ocrbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_ocrbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load OCRBench items stratified across ``question_type`` from ``echo840/OCRBench``."""
     ds = load_dataset("echo840/OCRBench", split="test")
     groups: dict[str, list[int]] = defaultdict(list)
     for idx, qtype in enumerate(ds["question_type"]):
         groups[str(qtype)].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(ds)))
+    chosen = _stratified_indices(groups, total=min(limit, len(ds, seed=sampling_seed)))
     items: list[EvalItem] = []
     for idx in chosen:
         row = ds[idx]
@@ -504,7 +509,7 @@ def load_ocrbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> l
     return items
 
 
-def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load balanced 2D and 3D spatial MCQ items from ``nyu-visionx/CV-Bench``."""
     half = max(1, limit // 2)
     rem = max(0, limit - half)
@@ -516,7 +521,7 @@ def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> li
         groups: dict[str, list[int]] = defaultdict(list)
         for idx, task_name in enumerate(ds["task"]):
             groups[str(task_name)].append(idx)
-        chosen = _stratified_indices(groups, total=min(sub_limit, len(ds)))
+        chosen = _stratified_indices(groups, total=min(sub_limit, len(ds, seed=sampling_seed)))
         for idx in chosen:
             row = ds[idx]
             prompt = (
@@ -537,7 +542,7 @@ def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> li
     return items
 
 
-def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load post-Feb-2026 spatial grounding items from ``BEHAVIOR-Spatial`` (Oct 2026, MIT)."""
     gt_patterns = [f"ir/gt/{task_name}.json" for task_name in BEHAVIOR_IR_TASKS]
     snap_gt = Path(
@@ -565,7 +570,7 @@ def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
         for rec in valid_records:
             flat.append((task_name, rec))
 
-    chosen = _stratified_indices(groups, total=min(limit, len(flat)))
+    chosen = _stratified_indices(groups, total=min(limit, len(flat, seed=sampling_seed)))
     needed_imgs = sorted({f"ir/{flat[flat_idx][1]['image_path']}" for flat_idx in chosen})
     snap_imgs = Path(
         snapshot_download(
@@ -606,7 +611,7 @@ def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
     return items
 
 
-def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load post-Feb-2026 single-frame spatial VQA items from ``BEHAVIOR-Spatial`` (Oct 2026, MIT)."""
     q_path = hf_hub_download(
         repo_id=BEHAVIOR_REPO_ID,
@@ -620,7 +625,7 @@ def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) 
         qid = str(rec.get("question_id", f"q_{idx}"))
         prefix = qid.split("_")[0]
         groups[prefix].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(records)))
+    chosen = _stratified_indices(groups, total=min(limit, len(records, seed=sampling_seed)))
     needed_imgs: set[str] = set()
     for idx in chosen:
         rec = records[idx]
@@ -663,7 +668,7 @@ def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) 
     return items
 
 
-def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load stratified multiple-choice MMMU validation items across all 30 subjects."""
     per_subject = max(1, (limit + len(MMMU_SUBJECTS) - 1) // len(MMMU_SUBJECTS))
     snap_dir = Path(
@@ -674,7 +679,7 @@ def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[
             max_workers=16,
         )
     )
-    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    rng = random.Random(sampling_seed)
     items: list[EvalItem] = []
     for subject in MMMU_SUBJECTS:
         if len(items) >= limit:
@@ -727,10 +732,10 @@ def load_mmmu(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[
     return items
 
 
-def load_realworldqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -> list[EvalItem]:
+def load_realworldqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load deterministic RealWorldQA items from ``xai-org/RealworldQA``."""
     ds = load_dataset("xai-org/RealworldQA", split="test")
-    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    rng = random.Random(sampling_seed)
     indices = list(range(len(ds)))
     rng.shuffle(indices)
     items: list[EvalItem] = []
@@ -750,13 +755,13 @@ def load_realworldqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE) -
     return items
 
 
-def load_mmlu_pro(limit: int) -> list[EvalItem]:
+def load_mmlu_pro(limit: int, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load pure-text 10-way MMLU-Pro items stratified across all 14 categories."""
     ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
     groups: dict[str, list[int]] = defaultdict(list)
     for idx, cat in enumerate(ds["category"]):
         groups[str(cat)].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(ds)))
+    chosen = _stratified_indices(groups, total=min(limit, len(ds, seed=sampling_seed)))
     items: list[EvalItem] = []
     for idx in chosen:
         row = ds[idx]
@@ -780,10 +785,10 @@ def load_mmlu_pro(limit: int) -> list[EvalItem]:
     return items
 
 
-def load_ifeval(limit: int) -> list[EvalItem]:
+def load_ifeval(limit: int, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> list[EvalItem]:
     """Load pure-text verifiable instruction-following items from ``google/IFEval``."""
     ds = load_dataset("google/IFEval", split="train")
-    rng = random.Random(DEFAULT_SAMPLING_SEED)
+    rng = random.Random(sampling_seed)
     indices = list(range(len(ds)))
     rng.shuffle(indices)
     items: list[EvalItem] = []
@@ -984,31 +989,32 @@ def load_task_items(
     fresh_dataset: str | None = None,
     rf_odv2_dataset: str | None = None,
     rf_odv2_rot_dataset: str | None = None,
+    sampling_seed: int = DEFAULT_SAMPLING_SEED,
 ) -> list[EvalItem]:
     """Dispatch one named benchmark task to its deterministic loader."""
     limit = max_samples if max_samples is not None else TASK_DEFAULT_LIMITS[task]
     if task == "refcoco_m":
-        return load_refcoco_m(limit, max_image_side=max_image_side)
+        return load_refcoco_m(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "countbench":
-        return load_countbench(limit, max_image_side=max_image_side)
+        return load_countbench(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "coco_det":
-        return load_coco_det(limit, max_image_side=max_image_side)
+        return load_coco_det(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "ocrbench":
-        return load_ocrbench(limit, max_image_side=max_image_side)
+        return load_ocrbench(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "cvbench":
-        return load_cvbench(limit, max_image_side=max_image_side)
+        return load_cvbench(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "behavior_ground":
-        return load_behavior_ground(limit, max_image_side=max_image_side)
+        return load_behavior_ground(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "behavior_vqa":
-        return load_behavior_vqa(limit, max_image_side=max_image_side)
+        return load_behavior_vqa(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "mmmu":
-        return load_mmmu(limit, max_image_side=max_image_side)
+        return load_mmmu(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "realworldqa":
-        return load_realworldqa(limit, max_image_side=max_image_side)
+        return load_realworldqa(limit, max_image_side=max_image_side, sampling_seed=sampling_seed)
     if task == "mmlu_pro":
-        return load_mmlu_pro(limit)
+        return load_mmlu_pro(limit, sampling_seed=sampling_seed)
     if task == "ifeval":
-        return load_ifeval(limit)
+        return load_ifeval(limit, sampling_seed=sampling_seed)
     if task == "fresh_docs":
         if not fresh_dataset:
             raise ValueError("Task 'fresh_docs' requires --fresh_dataset to be specified.")

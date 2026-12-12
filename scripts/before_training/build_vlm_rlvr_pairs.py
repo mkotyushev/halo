@@ -26,6 +26,7 @@ import torch
 from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_from_disk
 from datasets import Image as ImageFeature
 
+from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.log import configure_cli_logging
 from scripts.before_training.vlm_rlvr_reward import (
     MinedPair,
@@ -206,6 +207,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--allow_gt_rescue", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--attn_implementation", type=str, default="auto")
+    parser.add_argument("--max_pixels", type=int, default=None, help="Optional max_pixels bound for smart-resize VLM processors (e.g. 2560000 for Qwen3.5).")
+    parser.add_argument("--shard_index", type=int, default=0, help="0-based worker shard index for multi-GPU rollout mining.")
+    parser.add_argument("--num_shards", type=int, default=1, help="Total number of worker shards for multi-GPU rollout mining.")
+    parser.add_argument("--rollout_only", action=argparse.BooleanOptionalAction, default=False, help="Exit immediately after generating this shard's rollout JSONL cache.")
     parser.add_argument("--dtype", type=str, default="bfloat16")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -734,18 +739,28 @@ def main(argv: list[str] | None = None) -> None:
     )
     logger.info("Selected %d train + %d test verifiable RLVR prompts.", len(train_indices), len(test_indices))
 
-    train_cache = out_dir / "rollouts_train.jsonl"
-    test_cache = out_dir / "rollouts_test.jsonl"
+    if args.num_shards < 1 or not (0 <= args.shard_index < args.num_shards):
+        raise ValueError(f"Invalid shard {args.shard_index}/{args.num_shards}")
+    suffix = f".shard{args.shard_index}" if args.num_shards > 1 else ""
+    train_cache = out_dir / f"rollouts_train{suffix}.jsonl"
+    test_cache = out_dir / f"rollouts_test{suffix}.jsonl"
 
     if args.remine_only:
-        train_rollouts = _load_cache(train_cache)
-        test_rollouts = _load_cache(test_cache)
+        train_rollouts = _load_all_caches(out_dir, "rollouts_train")
+        test_rollouts = _load_all_caches(out_dir, "rollouts_test")
     else:
-        torch.manual_seed(args.seed)
+        shard_train_indices = train_indices[args.shard_index :: args.num_shards]
+        shard_test_indices = test_indices[args.shard_index :: args.num_shards]
+        torch.manual_seed(args.seed + args.shard_index)
         if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(args.seed)
+            torch.cuda.manual_seed_all(args.seed + args.shard_index)
         logger.info(
-            "Loading policy checkpoint from %s (%s, attn=%s)...", args.model_id, args.dtype, args.attn_implementation
+            "Loading policy checkpoint from %s (%s, attn=%s, shard=%d/%d)...",
+            args.model_id,
+            args.dtype,
+            args.attn_implementation,
+            args.shard_index,
+            args.num_shards,
         )
         model, processor, _ = load_halo_vlm(
             args.model_id,
@@ -756,16 +771,25 @@ def main(argv: list[str] | None = None) -> None:
             adapter_dir=args.adapter_dir,
             bolt_soft_token_range=args.bolt_soft_token_range,
         )
+        if args.max_pixels is not None:
+            apply_image_pixel_bounds(processor, None, args.max_pixels)
+            logger.info("Configured processor max_pixels=%d for rollout mining.", args.max_pixels)
         train_rollouts = _generate_rollouts_for_split(
-            model, processor, src_ds["train"], train_indices, train_cache, split_name="train", args=args
+            model, processor, src_ds["train"], shard_train_indices, train_cache, split_name="train", args=args
         )
         test_rollouts = _generate_rollouts_for_split(
-            model, processor, src_ds["test"], test_indices, test_cache, split_name="test", args=args
+            model, processor, src_ds["test"], shard_test_indices, test_cache, split_name="test", args=args
         )
         del model
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        if args.rollout_only:
+            logger.info("Rollout-only shard %d/%d finished (%d train, %d test).", args.shard_index, args.num_shards, len(train_rollouts), len(test_rollouts))
+            return
+        if args.num_shards > 1:
+            train_rollouts = _load_all_caches(out_dir, "rollouts_train")
+            test_rollouts = _load_all_caches(out_dir, "rollouts_test")
 
     train_smpo, train_audit = _build_smpo_split_from_rollouts(
         src_ds["train"],
@@ -822,6 +846,13 @@ def main(argv: list[str] | None = None) -> None:
         test_audit["kept_pairs"],
         audit["elapsed_seconds"],
     )
+
+
+def _load_all_caches(out_dir: Path, prefix: str) -> dict[int, dict[str, Any]]:
+    merged: dict[int, dict[str, Any]] = {}
+    for p in sorted(out_dir.glob(f'{prefix}*.jsonl')):
+        merged.update(_load_cache(p))
+    return merged
 
 
 def _load_cache(path: Path) -> dict[int, dict[str, Any]]:

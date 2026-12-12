@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import random
@@ -17,6 +18,16 @@ import torch
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_dtype_arg, add_hub_source_args, add_trust_remote_code_arg
 from scripts.eval.openai_client import OpenAIEvalClient, PredictionResult
+from scripts.eval.sahi_tiling import (
+    SAHI_TASKS,
+    configure_qwen_primary_max_pixels,
+    equalized_tile_processor,
+    make_grid_tiles,
+    merge_boxlist_sahi_predictions,
+    merge_labeled_sahi_predictions,
+    prepare_tile_image,
+)
+from halo.data.vlm_render import parse_soft_token_range
 from scripts.eval.serve_halo_openai import load_halo_vlm
 from scripts.eval.thinking import (
     ThinkingPolicy,
@@ -27,6 +38,7 @@ from scripts.eval.thinking import (
     resolve_thinking_policy,
 )
 from scripts.eval.vision_benchmarks import (
+    resolve_sampling_seed,
     ALL_BUILTIN_TASKS,
     DEFAULT_MAX_IMAGE_SIDE,
     RETENTION_TASKS,
@@ -72,6 +84,8 @@ TASK_PRIMARY_METRIC: dict[str, str] = {
     "fresh_docs": "score",
     "rf_odv2_local": "map50",
     "rf_odv2_local_rot35": "map50",
+    "rf_odv2_local_sahi": "map50",
+    "coco_det_sahi": "f1_50",
     "mmmu": "accuracy",
     "realworldqa": "accuracy",
     "mmlu_pro": "accuracy",
@@ -247,6 +261,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comma-separated RNG seeds (e.g. '42,43,44' for 3-seed evaluation; default: %(default)s).",
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Single-seed alias overriding --seeds (for judge harnesses passing --seed 42 / 43 / 44).",
+    )
+    parser.add_argument(
         "--temperature",
         type=float,
         default=0.0,
@@ -268,7 +288,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max_image_side",
         type=int,
         default=DEFAULT_MAX_IMAGE_SIDE,
-        help="Maximum longest edge in pixels for evaluation images (default: %(default)s).",
+        help="Maximum longest edge in pixels for evaluation images (0 = unclamped; default: %(default)s).",
+    )
+    parser.add_argument(
+        "--eval_version",
+        type=str,
+        default="v2",
+        help="Evaluation protocol version tag written into summary.json (e.g. 'v2' or 'v3'; default: %(default)s).",
+    )
+    parser.add_argument(
+        "--qwen_max_pixels",
+        type=int,
+        default=2_560_000,
+        help="VRAM-safe primary max_pixels cap for Qwen2VL/Qwen3VL processors (0 = leave HF default; default: %(default)s).",
+    )
+    parser.add_argument(
+        "--sahi_grid",
+        type=int,
+        default=3,
+        help="NxN overlapping tile grid for *_sahi secondary dense detection tasks (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--sahi_overlap",
+        type=float,
+        default=0.20,
+        help="Tile overlap fraction for *_sahi secondary dense detection tasks (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--sahi_tile_tokens",
+        type=int,
+        default=560,
+        help="Equalized vision token budget per tile across model families for *_sahi tasks (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--sahi_tile_batch_size",
+        type=int,
+        default=0,
+        help="Batch size per tile forward pass for *_sahi tasks (0 = reuse --batch_size; default: %(default)s).",
     )
     parser.add_argument(
         "--system_prompt",
@@ -550,11 +606,13 @@ def _score_task(
         }
         return _with_gen_stats(summary), records
 
-    if task == "coco_det":
+    if task in ("coco_det", "coco_det_sahi"):
         pred_boxes_per_query = [parse_boxes(pred.text) for pred in predictions]
         gt_boxes_per_query = [[] if item.metadata.get("is_absent") else list(item.target) for item in items]
         is_absent_per_query = [bool(item.metadata.get("is_absent")) for item in items]
-        summary, per_query = score_coco_det_dataset(pred_boxes_per_query, gt_boxes_per_query, is_absent_per_query)
+        summary, per_query = score_coco_det_dataset(
+            pred_boxes_per_query, gt_boxes_per_query, is_absent_per_query
+        )
         for item, pred, pred_boxes, gt_boxes, detail in zip(
             items, predictions, pred_boxes_per_query, gt_boxes_per_query, per_query, strict=True
         ):
@@ -666,7 +724,7 @@ def _score_task(
         }
         return _with_gen_stats(summary), records
 
-    if task in RF_ODV2_TASKS:
+    if task in RF_ODV2_TASKS or task == "rf_odv2_local_sahi":
         summary, per_image = score_rf_odv2_dataset(
             [pred.text for pred in predictions],
             [list(item.target) for item in items],
@@ -829,6 +887,171 @@ def _load_resumed_predictions(pred_path: Path, items: list[EvalItem]) -> list[Pr
     ]
 
 
+def _run_sahi_task_hf(
+    *,
+    task: str,
+    base_task: str,
+    model: torch.nn.Module,
+    processor: Any,
+    items: list[EvalItem],
+    global_preds: list[PredictionResult] | None,
+    system_prompt: str,
+    thinking_policy: ThinkingPolicy,
+    thinking_max_tokens: int,
+    temperature: float,
+    top_p: float,
+    grid_n: int,
+    overlap: float,
+    tile_tokens: int,
+    tile_bs: int,
+    partial_path: Path | None = None,
+) -> list[PredictionResult]:
+    """Run Option-1 SAHI (1x1 global + NxN equalized-token overlapping tiles + seam-drop + NMS)."""
+    tile_base_cap = 1024 if base_task == "rf_odv2_local" else TASK_MAX_NEW_TOKENS.get(base_task, 256)
+    tile_think_budget = min(int(thinking_max_tokens), 1024) if thinking_policy.enabled else 0
+    tile_max_new = resolve_task_max_tokens(
+        base_task,
+        thinking_enabled=thinking_policy.enabled,
+        thinking_budget=tile_think_budget,
+        base_override=tile_base_cap,
+    )
+
+    if global_preds is None:
+        global_max_new = resolve_task_max_tokens(
+            base_task,
+            thinking_enabled=thinking_policy.enabled,
+            thinking_budget=thinking_max_tokens,
+        )
+        global_preds = []
+        g_bs = max(1, min(tile_bs, 2))
+        for start in range(0, len(items), g_bs):
+            global_preds.extend(
+                _generate_batch_hf(
+                    model,
+                    processor,
+                    items[start : start + g_bs],
+                    system_prompt=system_prompt,
+                    thinking_policy=thinking_policy,
+                    max_new_tokens=global_max_new,
+                    temperature=temperature,
+                    top_p=top_p,
+                )
+            )
+
+    cached_by_id: dict[str, PredictionResult] = {}
+    if partial_path is not None and partial_path.is_file():
+        try:
+            with open(partial_path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    r = json.loads(line)
+                    cached_by_id[str(r["id"])] = PredictionResult(
+                        text=str(r.get("text", "")),
+                        reasoning=str(r.get("reasoning", "")),
+                        thinking_truncated=bool(r.get("thinking_truncated", False)),
+                        finish_reason=str(r.get("finish_reason", "stop")),
+                        prompt_tokens=int(r.get("prompt_tokens", 0) or 0),
+                        completion_tokens=int(r.get("completion_tokens", 0) or 0),
+                    )
+            if cached_by_id:
+                logger.info("[%s] Resuming %d/%d completed SAHI items from %s", task, len(cached_by_id), len(items), partial_path)
+        except Exception as exc:
+            logger.warning("[%s] Ignoring unreadable partial cache %s: %s", task, partial_path, exc)
+            cached_by_id = {}
+
+    results: list[PredictionResult] = []
+    t0 = time.perf_counter()
+    with equalized_tile_processor(processor, tile_tokens=tile_tokens):
+        for idx, (item, g_pred) in enumerate(zip(items, global_preds, strict=True)):
+            if item.item_id in cached_by_id:
+                results.append(cached_by_id[item.item_id])
+                continue
+            raw_img = item.images[0]
+            tiles = make_grid_tiles(raw_img, grid_n=grid_n, overlap=overlap)
+            sub_items: list[EvalItem] = []
+            for crop, *_ in tiles:
+                sub = copy.copy(item)
+                sub.images = [prepare_tile_image(crop, processor, tile_tokens=tile_tokens)]
+                sub_items.append(sub)
+            tile_preds: list[PredictionResult] = []
+            eff_bs = max(1, int(tile_bs))
+            for start in range(0, len(sub_items), eff_bs):
+                tile_preds.extend(
+                    _generate_batch_hf(
+                        model,
+                        processor,
+                        sub_items[start : start + eff_bs],
+                        system_prompt=system_prompt,
+                        thinking_policy=thinking_policy,
+                        max_new_tokens=tile_max_new,
+                        temperature=temperature,
+                        top_p=top_p,
+                    )
+                )
+            tile_bounds = [
+                (tp.text, x0, y0, x1, y1)
+                for (_, x0, y0, x1, y1), tp in zip(tiles, tile_preds, strict=True)
+            ]
+            if base_task == "rf_odv2_local":
+                merged_text = merge_labeled_sahi_predictions(
+                    global_text=g_pred.text,
+                    tile_texts_and_bounds=tile_bounds,
+                    valid_classes=list(item.metadata.get("task_classes") or []) or None,
+                    iou_thr=0.50,
+                    min_edge_cut=6.0,
+                )
+            else:
+                merged_text = merge_boxlist_sahi_predictions(
+                    global_text=g_pred.text,
+                    tile_texts_and_bounds=tile_bounds,
+                    iou_thr=0.50,
+                    min_edge_cut=6.0,
+                )
+            any_trunc = bool(g_pred.thinking_truncated) or any(tp.thinking_truncated for tp in tile_preds)
+            any_len = g_pred.finish_reason == "length" or any(tp.finish_reason == "length" for tp in tile_preds)
+            merged_pred = PredictionResult(
+                text=merged_text,
+                reasoning="",
+                thinking_truncated=any_trunc,
+                finish_reason="length" if any_len else "stop",
+                prompt_tokens=int(g_pred.prompt_tokens) + sum(int(tp.prompt_tokens) for tp in tile_preds),
+                completion_tokens=int(g_pred.completion_tokens) + sum(int(tp.completion_tokens) for tp in tile_preds),
+            )
+            results.append(merged_pred)
+            if partial_path is not None:
+                with open(partial_path, "a", encoding="utf-8") as pfh:
+                    pfh.write(
+                        json.dumps(
+                            {
+                                "id": item.item_id,
+                                "text": merged_pred.text,
+                                "reasoning": "",
+                                "thinking_truncated": merged_pred.thinking_truncated,
+                                "finish_reason": merged_pred.finish_reason,
+                                "prompt_tokens": merged_pred.prompt_tokens,
+                                "completion_tokens": merged_pred.completion_tokens,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            done = idx + 1
+            if done % 20 == 0 or done == len(items):
+                logger.info(
+                    "[%s] %d/%d items done (grid=%dx%d tok=%d, %.1fs elapsed)",
+                    task,
+                    done,
+                    len(items),
+                    grid_n,
+                    grid_n,
+                    tile_tokens,
+                    time.perf_counter() - t0,
+                )
+    return results
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entry point for running two-tier VLM evaluation."""
     configure_cli_logging()
@@ -841,25 +1064,42 @@ def main(argv: list[str] | None = None) -> None:
         has_fresh_dataset=bool(args.fresh_dataset),
         has_rf_odv2_dataset=bool(args.rf_odv2_dataset),
     )
-    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    if args.seed is not None:
+        seeds = [int(args.seed)]
+    else:
+        seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     if not seeds:
         raise ValueError("--seeds must provide at least one integer seed.")
 
-    logger.info("Loading tasks: %s", ", ".join(tasks))
-    task_items: dict[str, list[EvalItem]] = {}
-    for task in tasks:
-        t0 = time.perf_counter()
-        side_cap = args.rf_odv2_max_image_side if task in RF_ODV2_TASKS else args.max_image_side
-        items = load_task_items(
-            task,
-            max_samples=args.max_samples_per_task,
-            max_image_side=side_cap,
-            fresh_dataset=args.fresh_dataset,
-            rf_odv2_dataset=args.rf_odv2_dataset,
-            rf_odv2_rot_dataset=args.rf_odv2_rot_dataset,
-        )
-        task_items[task] = items
-        logger.info("Loaded %-16s: %d items (%.1fs)", task, len(items), time.perf_counter() - t0)
+    logger.info("Loading tasks for seeds %s: %s", seeds, ", ".join(tasks))
+    seed_task_items: dict[int, dict[str, list[EvalItem]]] = {}
+    base_cache: dict[tuple[str, int], list[EvalItem]] = {}
+    for seed in seeds:
+        s_seed = resolve_sampling_seed(seed)
+        per_task: dict[str, list[EvalItem]] = {}
+        for task in tasks:
+            t0 = time.perf_counter()
+            base_task = SAHI_TASKS.get(task, task)
+            # Full-split benchmarks do not depend on sampling_seed; reuse decoded PIL images across seeds.
+            eff_s_seed = 0 if base_task in (*RF_ODV2_TASKS, "fresh_docs") else s_seed
+            cache_key = (base_task, eff_s_seed)
+            if cache_key in base_cache:
+                items = base_cache[cache_key]
+            else:
+                side_cap = args.rf_odv2_max_image_side if base_task in RF_ODV2_TASKS else args.max_image_side
+                items = load_task_items(
+                    base_task,
+                    max_samples=args.max_samples_per_task,
+                    max_image_side=side_cap,
+                    fresh_dataset=args.fresh_dataset,
+                    rf_odv2_dataset=args.rf_odv2_dataset,
+                    rf_odv2_rot_dataset=args.rf_odv2_rot_dataset,
+                    sampling_seed=s_seed,
+                )
+                base_cache[cache_key] = items
+                logger.info("[seed=%d] Loaded %-18s: %d items (%.1fs)", seed, base_task, len(items), time.perf_counter() - t0)
+            per_task[task] = items
+        seed_task_items[seed] = per_task
 
     model: torch.nn.Module | None = None
     processor: Any = None
@@ -868,9 +1108,7 @@ def main(argv: list[str] | None = None) -> None:
     chat_template = ""
 
     if args.backend == "hf":
-        logger.info(
-            "Loading model %s via HF backend (dtype=%s, attn=%s)", args.model_id, args.dtype, args.attn_implementation
-        )
+        logger.info("Loading model %s via HF backend (dtype=%s, attn=%s)", args.model_id, args.dtype, args.attn_implementation)
         model, processor = load_eval_model(
             args.model_id,
             revision=args.revision,
@@ -880,6 +1118,8 @@ def main(argv: list[str] | None = None) -> None:
             adapter_dir=args.adapter_dir,
             bolt_soft_token_range=args.bolt_soft_token_range,
         )
+        if args.qwen_max_pixels > 0 and configure_qwen_primary_max_pixels(processor, args.qwen_max_pixels):
+            logger.info("Configured Qwen primary max_pixels=%d (VRAM guard for unclamped eval)", args.qwen_max_pixels)
         chat_template = str(getattr(processor, "chat_template", "") or "")
         thinking_policy = resolve_thinking_policy(
             args.model_id,
@@ -893,7 +1133,9 @@ def main(argv: list[str] | None = None) -> None:
             args.thinking_mode,
             reasoning_effort=args.reasoning_effort,
         )
-        provider_order = tuple(p.strip() for p in (args.provider_order or "").split(",") if p.strip())
+        provider_order = tuple(
+            p.strip() for p in (args.provider_order or "").split(",") if p.strip()
+        )
         logger.info(
             "Using OpenAI-compatible backend: base=%s model=%s thinking=%s (family=%s, effort=%s)",
             args.api_base,
@@ -923,9 +1165,10 @@ def main(argv: list[str] | None = None) -> None:
         seed_dir.mkdir(parents=True, exist_ok=True)
         seed_task_metrics: dict[str, dict[str, float]] = {}
         seed_task_records: dict[str, list[dict[str, Any]]] = {}
+        seed_task_preds: dict[str, list[PredictionResult]] = {}
 
         for task in tasks:
-            items = task_items[task]
+            items = seed_task_items[seed][task]
             pred_path = seed_dir / f"{task}.jsonl"
             preds: list[PredictionResult] | None = None
             t_task = time.perf_counter()
@@ -933,9 +1176,38 @@ def main(argv: list[str] | None = None) -> None:
             if args.resume:
                 preds = _load_resumed_predictions(pred_path, items)
                 if preds is not None:
-                    logger.info(
-                        "[seed=%d] %-16s reusing %d saved predictions from %s", seed, task, len(preds), pred_path
-                    )
+                    logger.info("[seed=%d] %-18s reusing %d saved predictions from %s", seed, task, len(preds), pred_path)
+
+            if preds is None and task in SAHI_TASKS:
+                if args.backend != "hf":
+                    raise ValueError(f"Task {task!r} requires --backend=hf for equalized-token SAHI tiling.")
+                assert model is not None and processor is not None
+                base_task = SAHI_TASKS[task]
+                global_preds = seed_task_preds.get(base_task)
+                if global_preds is None:
+                    global_preds = _load_resumed_predictions(seed_dir / f"{base_task}.jsonl", items)
+                tile_bs = args.sahi_tile_batch_size if args.sahi_tile_batch_size > 0 else args.batch_size
+                partial_path = seed_dir / f"{task}.partial.jsonl" if args.resume else None
+                preds = _run_sahi_task_hf(
+                    task=task,
+                    base_task=base_task,
+                    model=model,
+                    processor=processor,
+                    items=items,
+                    global_preds=global_preds,
+                    system_prompt=args.system_prompt,
+                    thinking_policy=thinking_policy,
+                    thinking_max_tokens=args.thinking_max_tokens,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    grid_n=args.sahi_grid,
+                    overlap=args.sahi_overlap,
+                    tile_tokens=args.sahi_tile_tokens,
+                    tile_bs=tile_bs,
+                    partial_path=partial_path,
+                )
+                if partial_path is not None and partial_path.exists():
+                    partial_path.unlink(missing_ok=True)
 
             if preds is None:
                 is_text_only = all(not item.images for item in items)
@@ -1006,6 +1278,7 @@ def main(argv: list[str] | None = None) -> None:
             summary, records = _score_task(task, items, preds)
             seed_task_metrics[task] = summary
             seed_task_records[task] = records
+            seed_task_preds[task] = preds
             with open(pred_path, "w", encoding="utf-8") as fh:
                 for rec in records:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1033,6 +1306,19 @@ def main(argv: list[str] | None = None) -> None:
 
     aggregate = _aggregate_across_seeds(per_seed_results)
     payload = {
+        "eval_version": args.eval_version,
+        "max_image_side": args.max_image_side,
+        "rf_odv2_max_image_side": args.rf_odv2_max_image_side,
+        "qwen_max_pixels": args.qwen_max_pixels,
+        "sahi_config": (
+            {
+                "grid": args.sahi_grid,
+                "overlap": args.sahi_overlap,
+                "tile_tokens": args.sahi_tile_tokens,
+            }
+            if any(t in SAHI_TASKS for t in tasks)
+            else None
+        ),
         "model_id": args.model_id,
         "api_model": resolved_api_model if args.backend == "openai" else None,
         "run_label": args.run_label,

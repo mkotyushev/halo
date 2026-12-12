@@ -1,0 +1,69 @@
+# Stage-2 Verifiable Spatial RLVR via Stock Halo VLM-SMPO for Qwen3.5-9B (LM-only LoRA).
+# Uses qwen3.5-nothink-default.jinja during preference tokenization so `<think>\n\n</think>\n\n` sits inside masked prompt_input_ids,
+# preserving 100% of Qwen3.5-9B's native `<think>` circuit while eliminating dense detection loops and duplicate boxes.
+# Launch: torchrun --nproc_per_node=2 scripts/training/preference/smpo.py <this config>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-9B
+attn_implementation: sdpa
+chat_template: jinja-templates/qwen3/qwen3.5-nothink-default.jinja
+force_chat_template: true
+max_pixels: 2560000
+
+# --- Dataset ---
+dataset: /tmp/halo_work/qwen35_9b_r1_smpo_pairs/hf_dataset
+
+# --- PEFT (LM-only LoRA: 200 hybrid LM projections; visual & MTP untouched) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- SMPO Hyperparameters ---
+beta: 1.0
+loss_type: smooth_lower_bound
+use_margin_schedule: true
+initial_margin: 0.05
+target_margin: 0.35
+chosen_sft_ratio: 1.0
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 4        # effective batch = 16 on 2x H100
+num_train_epochs: 2.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.5e-05
+lr_scheduler_type: cosine
+warmup_steps: 15
+weight_decay: 0.01
+max_grad_norm: 1.0
+seed: 42
+
+# --- Sequence Lengths ---
+max_length: 6144
+max_prompt_length: 3072
+
+# --- Output ---
+output_dir: checkpoints/smpo-qwen3.5-9b-stage2-rlvr-lora
+eval_strategy: steps
+eval_steps: 35
+save_strategy: steps
+save_steps: 70
+save_total_limit: 4
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+dataset_num_proc: 4
+
+# --- Tokens ---
+pad_token: <|endoftext|>
+eos_token: <|im_end|>
