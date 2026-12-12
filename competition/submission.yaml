@@ -6,16 +6,19 @@ partner_tracks: ["nebius", "modal", "lovable"]
 title: "Unlocking Latent Dual-Mode Native-Resolution Dense Spatial Grounding on Nemotron-3.5-Bolt-E4B via 100k SFT + 2-Round VLM-SMPO"
 description: >-
   Unlocks the dormant 1,411 vision/audio tensors inside nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 across discrete native
-  resolutions {280, 560, 1120} and both NoThink (fast) and Think=medium modes while improving general retention:
+  resolutions {280, 560, 1120} and both NoThink (fast) and Think=medium modes with positive transfer to general
+  multimodal and text retention (+8.54 pp 12-task macro average, 11 wins + 1 tie and zero regressions across 3 seeds):
   (1) Added discrete Gemma-4 pretrained soft-token bucket clamping [280, 1120] with tight per-batch ViT padding and 25%
   multi-scale training jitter (halo/data/vlm_render.py, halo/configs/script_arguments.py), plus bit-exact fused VLM
   cross-entropy and length-grouped batching (halo/model_loading/vlm_memory.py);
   (2) Built a 100% open, leak-free 109.2k multimodal spatial dataset (grounding_100k_v2 + 2,500 unpaired self-thought
   anchors preserving 100% of Bolt-E4B's <|think|> gate during 0-trace spatial SFT);
   (3) Added 2-round verifiable spatial VLM-SMPO (scripts/before_training/build_vlm_rlvr_pairs.py,
-  vlm_rlvr_reward.py) with ZLIB/duplicate-box loop elimination and recall-deficit weighting, lifting Eval v3 Think=medium
-  Tier-1 perception to 78.27% (93.60% RefCOCO-m, 78.00% CountBench, 29.80% single-pass and >36.9% SAHI-tiled RF-ODv2)
-  and General Retention to 68.49% (92.50% IFEval, 65.36% MMLU-Pro).
+  vlm_rlvr_reward.py; Round-1 2ep + Round-2 1ep pure on-policy E066-R2-Ep1 rank-128 LoRA) with ZLIB/duplicate-box loop
+  elimination and recall-deficit weighting, lifting 3-seed Eval v3 Think=medium All-12 macro average from 55.86% to
+  64.40% (+8.54 pp), Tier-1 Perception from 69.00% to 77.85% (+8.85 pp; 93.07% RefCOCO-m, 61.21% COCO-Det), Tier-2 Fresh
+  Spatial from 20.75% to 37.41% (+16.66 pp; 35.78% BEHAVIOR-Ground, 29.57% single-pass and 37.87% Think / 38.45% NoThink
+  SAHI-tiled RF-ODv2 with 0.00% loop collapse), and General Retention from 65.77% to 67.83% (+2.06 pp; 92.83% IFEval).
 base_commit: "4a6c0a60420262c1da8de11b32277a0d1bc1581b"
 
 run:
@@ -34,29 +37,34 @@ run:
 result:
   metric: "tier1_perception (5-benchmark macro average: RefCOCO-m, CountBench, COCO-Det, OCRBench, CV-Bench)"
   unit: "%"
-  baseline: 68.57
-  value: 78.27
+  baseline: 69.00
+  value: 77.85
   repeats: 3
   seed: 42
   conditions: >-
     Eval v3 unclamped native discrete soft-token resolution [280, 1120] (max_image_side=0, rf_odv2_max_image_side=0),
     Thinking ON (reasoning_effort=medium, thinking_max_tokens=1536), greedy temperature=0.0 across 3 stratified
-    evaluation seeds (--seeds=42,43,44), BF16 SDPA. Accompanying composites: Tier-1 Perception 68.57% -> 78.27%
-    (+9.70 pp), RF-ODv2 fresh dense multi-class mAP50 1.62% -> 29.80% (+28.18 pp single-pass; >36.92% with 3x3@560 SAHI
-    tiling), General Retention 65.82% -> 68.49% (+2.67 pp; IFEval 89.50% -> 92.50%, MMLU-Pro 60.71% -> 65.36%).
+    evaluation seeds (--seeds=42,43,44), BF16 SDPA (Headliner E066-R2 Ep1 rank-128 composed LoRA). Accompanying 3-seed
+    composites (mean ± std): All-12 macro average 55.86% ± 0.19% -> 64.40% ± 0.31% (+8.54 pp, zero regressions across
+    all 12 tasks), Tier-1 Perception 69.00% ± 0.73% -> 77.85% ± 0.31% (+8.85 pp), Tier-2 Fresh Spatial 20.75% ± 0.46% ->
+    37.41% ± 2.20% (+16.66 pp; RF-ODv2 mAP@50 3.36% -> 29.57% single-pass with 0.00% loop collapse, and 37.87% Think /
+    38.45% NoThink with 3x3@560 SAHI tiling on seed=42), General Retention 65.77% ± 0.20% -> 67.83% ± 1.13% (+2.06 pp
+    positive transfer across MMMU, RealWorldQA, MMLU-Pro, and IFEval). Fast NoThink mode (seed=42) also rises from
+    45.96% -> 58.85% All-12 (Tier-1 51.23% -> 74.04%, RefCOCO-m 29.20% -> 94.40%, COCO-Det 23.93% -> 68.20%, RF-ODv2
+    0.92% -> 30.58%).
   points:
-    - {label: "RefCOCO-m (acc@50)", baseline: 73.20, value: 93.60}
-    - {label: "CountBench (exact_match)", baseline: 71.20, value: 78.00}
-    - {label: "COCO-Det (f1@50)", baseline: 40.66, value: 61.49}
-    - {label: "OCRBench (accuracy)", baseline: 76.80, value: 77.60}
-    - {label: "CV-Bench (accuracy)", baseline: 81.00, value: 80.67}
-    - {label: "BEHAVIOR-Ground (acc@50)", baseline: 18.67, value: 29.33}
-    - {label: "BEHAVIOR-VQA (accuracy)", baseline: 36.67, value: 40.67}
-    - {label: "RF-ODv2 Fresh Dense OD (mAP@50)", baseline: 1.62, value: 29.80}
-    - {label: "MMMU (accuracy)", baseline: 56.25, value: 52.50}
-    - {label: "RealWorldQA (accuracy)", baseline: 56.80, value: 63.60}
-    - {label: "MMLU-Pro (accuracy)", baseline: 60.71, value: 65.36}
-    - {label: "IFEval (prompt_strict)", baseline: 89.50, value: 92.50}
+    - {label: "RefCOCO-m (acc@50)", baseline: 75.07, value: 93.07}
+    - {label: "CountBench (exact_match)", baseline: 73.47, value: 75.47}
+    - {label: "COCO-Det (f1@50)", baseline: 37.09, value: 61.21}
+    - {label: "OCRBench (accuracy)", baseline: 77.60, value: 77.60}
+    - {label: "CV-Bench (accuracy)", baseline: 81.78, value: 81.89}
+    - {label: "BEHAVIOR-Ground (acc@50)", baseline: 15.78, value: 35.78}
+    - {label: "BEHAVIOR-VQA (accuracy)", baseline: 43.11, value: 46.89}
+    - {label: "RF-ODv2 Fresh Dense OD (mAP@50)", baseline: 3.36, value: 29.57}
+    - {label: "MMMU (accuracy)", baseline: 51.39, value: 53.75}
+    - {label: "RealWorldQA (accuracy)", baseline: 60.00, value: 62.93}
+    - {label: "MMLU-Pro (accuracy)", baseline: 60.36, value: 61.79}
+    - {label: "IFEval (prompt_strict)", baseline: 91.33, value: 92.83}
 
 optimization:
   category: ""
@@ -74,6 +82,10 @@ finetune:
     --train_sampling_strategy=group_by_length --per_device_train_batch_size=16 --gradient_accumulation_steps=2
     --seed=42 --report_to=none && torchrun --nproc_per_node=2 scripts/training/preference/smpo.py
     examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-rlvr-dynres-lora.yaml --seed=42 --report_to=none
+    && torchrun --nproc_per_node=2 scripts/training/preference/smpo.py
+    examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-rlvr-dynres-lora.yaml --model_name_or_path=/work/r1_merged
+    --dataset=/work/bolt_dynres_r2_smpo_pairs/hf_dataset --num_train_epochs=1.0 --learning_rate=1.2e-5
+    --output_dir=checkpoints/smpo-nemotron-bolt-e4b-stage2-r2-ep1-lora --seed=42 --report_to=none
   dataset: "mkotyushev/halo-bolt-grounding-100k-v2-dual"
   dataset_code: "scripts/before_training/build_grounding_100k.py"
   generated_with:
@@ -101,12 +113,14 @@ agents:
   - {name: "Antigravity", model: "Claude Opus 5.5 (High)"}
 notes: >-
   Cross-architecture generality of the exact 100k Stage-1 LM-only LoRA + 2-round VLM-SMPO recipe is verified across 4
-  models spanning 3 VLM architectures: Nemotron-3.5-Bolt-E4B (Gemma-4 shared-KV dual-mode), Ministral-3-3B & 8B
+  models spanning 3 VLM architectures: Nemotron-3.5-Bolt-E4B (Gemma-4 shared-KV dual-mode, +8.54 pp All-12, +8.85 pp
+  Tier-1), Ministral-3-8B (+8.95 pp All-12, +18.27 pp Tier-1) & Ministral-3-3B (+8.71 pp All-12, +16.16 pp Tier-1)
   (Pixtral ViT), and Qwen3.5-9B (hybrid GatedDeltaNet + full attention), plus downstream agentic remote sensing
   segmentation with SAM 3 (Mapflow Interactive).
 limitations: >-
   LM-only LoRA freezes the Gemma-4 vision/audio towers and 54 shared-KV tensors to prevent general capability
   forgetting, so sub-patch tiny objects (<16px) benefit further from Option-1 3x3@560 SAHI inference tiling
-  (scripts/eval/sahi_tiling.py, +7.32 pp on RF-ODv2). Thinking mode uses up to 1,536 reasoning tokens (21.2% truncation
-  on multi-image MMMU diagrams; raising thinking_max_tokens to 3072 recovers long-chain academic reasoning).
+  (scripts/eval/sahi_tiling.py, lifting RF-ODv2 mAP@50 from 29.57% to 37.87% in Think and from 30.58% to 38.45% in
+  NoThink). Thinking mode uses up to 1,536 reasoning tokens (21.7% truncation on multi-image MMMU diagrams vs 22.9% on
+  base; raising thinking_max_tokens to 3072 recovers long-chain academic reasoning).
 extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"}
