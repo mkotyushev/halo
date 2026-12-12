@@ -411,6 +411,7 @@ def load_coco_det(limit_images: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
         "detection-datasets/coco",
         data_files={"val": "data/val-*.parquet"},
         split="val",
+        verification_mode="no_checks",
     )
     cat_feature = ds.features["objects"]["category"].feature
     cat_names: list[str] = list(getattr(cat_feature, "names", None) or COCO_80_CLASSES)
