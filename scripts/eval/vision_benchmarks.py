@@ -302,7 +302,7 @@ def load_countbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *,
     groups: dict[str, list[int]] = defaultdict(list)
     for idx, num in enumerate(ds["number"]):
         groups[str(int(num))].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(ds, seed=sampling_seed)))
+    chosen = _stratified_indices(groups, total=min(limit, len(ds)), seed=sampling_seed)
     items: list[EvalItem] = []
     for idx in chosen:
         row = ds[idx]
@@ -491,7 +491,7 @@ def load_ocrbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, s
     groups: dict[str, list[int]] = defaultdict(list)
     for idx, qtype in enumerate(ds["question_type"]):
         groups[str(qtype)].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(ds, seed=sampling_seed)))
+    chosen = _stratified_indices(groups, total=min(limit, len(ds)), seed=sampling_seed)
     items: list[EvalItem] = []
     for idx in chosen:
         row = ds[idx]
@@ -521,7 +521,7 @@ def load_cvbench(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, *, sa
         groups: dict[str, list[int]] = defaultdict(list)
         for idx, task_name in enumerate(ds["task"]):
             groups[str(task_name)].append(idx)
-        chosen = _stratified_indices(groups, total=min(sub_limit, len(ds, seed=sampling_seed)))
+        chosen = _stratified_indices(groups, total=min(sub_limit, len(ds)), seed=sampling_seed)
         for idx in chosen:
             row = ds[idx]
             prompt = (
@@ -570,7 +570,7 @@ def load_behavior_ground(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SID
         for rec in valid_records:
             flat.append((task_name, rec))
 
-    chosen = _stratified_indices(groups, total=min(limit, len(flat, seed=sampling_seed)))
+    chosen = _stratified_indices(groups, total=min(limit, len(flat)), seed=sampling_seed)
     needed_imgs = sorted({f"ir/{flat[flat_idx][1]['image_path']}" for flat_idx in chosen})
     snap_imgs = Path(
         snapshot_download(
@@ -625,7 +625,7 @@ def load_behavior_vqa(limit: int, max_image_side: int = DEFAULT_MAX_IMAGE_SIDE, 
         qid = str(rec.get("question_id", f"q_{idx}"))
         prefix = qid.split("_")[0]
         groups[prefix].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(records, seed=sampling_seed)))
+    chosen = _stratified_indices(groups, total=min(limit, len(records)), seed=sampling_seed)
     needed_imgs: set[str] = set()
     for idx in chosen:
         rec = records[idx]
@@ -761,7 +761,7 @@ def load_mmlu_pro(limit: int, *, sampling_seed: int = DEFAULT_SAMPLING_SEED) -> 
     groups: dict[str, list[int]] = defaultdict(list)
     for idx, cat in enumerate(ds["category"]):
         groups[str(cat)].append(idx)
-    chosen = _stratified_indices(groups, total=min(limit, len(ds, seed=sampling_seed)))
+    chosen = _stratified_indices(groups, total=min(limit, len(ds)), seed=sampling_seed)
     items: list[EvalItem] = []
     for idx in chosen:
         row = ds[idx]

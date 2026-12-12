@@ -83,3 +83,43 @@ def test_qwen35_nothink_template_prefix_invariant() -> None:
     assert p_txt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert c_txts[0].startswith('[{"box_2d":')
     assert "<think>" not in c_txts[0]
+
+
+def test_stratified_task_loaders_accept_sampling_seed(monkeypatch, tmp_path) -> None:
+    import json
+    from PIL import Image
+    import scripts.eval.vision_benchmarks as vb
+
+    img = Image.new("RGB", (32, 32), color=(120, 80, 40))
+
+    class FakeHFDataset:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __len__(self):
+            return len(self._rows)
+
+        def __getitem__(self, key):
+            if isinstance(key, str):
+                return [r[key] for r in self._rows]
+            return self._rows[key]
+
+    def fake_load_dataset(name, *args, **kwargs):
+        if name == "vikhyatk/CountBenchQA":
+            return FakeHFDataset([{"image": img, "question": f"How many {i}?", "number": (i % 3) + 2, "text": ""} for i in range(12)])
+        if name == "echo840/OCRBench":
+            return FakeHFDataset([{"image": img, "question": f"Read {i}", "answer": [str(i)], "dataset": "d", "question_type": f"qt_{i%2}"} for i in range(12)])
+        if name == "nyu-visionx/CV-Bench":
+            return FakeHFDataset([{"idx": i, "image": img, "prompt": f"Q{i}", "choices": ["a", "b"], "answer": "(A)", "task": f"t_{i%2}", "source": "s"} for i in range(12)])
+        if name == "TIGER-Lab/MMLU-Pro":
+            return FakeHFDataset([{"question_id": i, "question": f"Q{i}", "options": ["a", "b", "c", "d"], "answer": "A", "category": f"cat_{i%2}"} for i in range(12)])
+        raise AssertionError(f"Unexpected dataset {name}")
+
+    monkeypatch.setattr(vb, "load_dataset", fake_load_dataset)
+    for task_fn in (vb.load_countbench, vb.load_ocrbench, vb.load_cvbench):
+        a = [it.item_id for it in task_fn(6, sampling_seed=vb.resolve_sampling_seed(42))]
+        b = [it.item_id for it in task_fn(6, sampling_seed=vb.resolve_sampling_seed(43))]
+        assert len(a) == 6 and len(b) == 6 and a != b
+    m42 = [it.item_id for it in vb.load_mmlu_pro(6, sampling_seed=vb.resolve_sampling_seed(42))]
+    m43 = [it.item_id for it in vb.load_mmlu_pro(6, sampling_seed=vb.resolve_sampling_seed(43))]
+    assert len(m42) == 6 and len(m43) == 6 and m42 != m43
