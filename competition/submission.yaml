@@ -1,165 +1,112 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
+# Halo Competition submission: competition/submission.yaml (ft-nemotron).
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "ft-mistral"
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
+track: "ft-nemotron"
+partner_tracks: ["nebius", "modal", "lovable"]
+title: "Unlocking Latent Dual-Mode Native-Resolution Dense Spatial Grounding on Nemotron-3.5-Bolt-E4B via 100k SFT + 2-Round VLM-SMPO"
+description: >-
+  Unlocks the dormant 1,411 vision/audio tensors inside nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 across discrete native
+  resolutions {280, 560, 1120} and both NoThink (fast) and Think=medium modes while improving general retention:
+  (1) Added discrete Gemma-4 pretrained soft-token bucket clamping [280, 1120] with tight per-batch ViT padding and 25%
+  multi-scale training jitter (halo/data/vlm_render.py, halo/configs/script_arguments.py), plus bit-exact fused VLM
+  cross-entropy and length-grouped batching (halo/model_loading/vlm_memory.py);
+  (2) Built a 100% open, leak-free 109.2k multimodal spatial dataset (grounding_100k_v2 + 2,500 unpaired self-thought
+  anchors preserving 100% of Bolt-E4B's <|think|> gate during 0-trace spatial SFT);
+  (3) Added 2-round verifiable spatial VLM-SMPO (scripts/before_training/build_vlm_rlvr_pairs.py,
+  vlm_rlvr_reward.py) with ZLIB/duplicate-box loop elimination and recall-deficit weighting, lifting Eval v3 Think=medium
+  Tier-1 perception to 78.27% (93.60% RefCOCO-m, 78.00% CountBench, 29.80% single-pass and >36.9% SAHI-tiled RF-ODv2)
+  and General Retention to 68.49% (92.50% IFEval, 65.36% MMLU-Pro).
 base_commit: "4a6c0a60420262c1da8de11b32277a0d1bc1581b"
 
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: >-
+    python scripts/training/sft.py examples/sft/qwen3_5/qwen3.5-9b-vl-docvqa.yaml
+    --model_name_or_path=nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 --attn_implementation=sdpa --use_peft=true
+    --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
+    --assistant_message_template='<|turn>model' --pad_token='<pad>' --eos_token='<turn|>'
+    --max_length=2048 --per_device_train_batch_size=1 --gradient_accumulation_steps=1 --max_steps=10
+    --eval_strategy=no --save_strategy=no --overwrite_output_dir=true --output_dir=/tmp/ft-nemotron-smoke --report_to=none
+  config: "examples/sft/gemma4/sft-nemotron-bolt-e4b-grounding-dynres-lora.yaml"
+  gpus: 1
+  hardware: "H100"
+  minutes: 4
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "tier1_perception (5-benchmark macro average: RefCOCO-m, CountBench, COCO-Det, OCRBench, CV-Bench)"
+  unit: "%"
+  baseline: 68.57
+  value: 78.27
+  repeats: 3
+  seed: 42
+  conditions: >-
+    Eval v3 unclamped native discrete soft-token resolution [280, 1120] (max_image_side=0, rf_odv2_max_image_side=0),
+    Thinking ON (reasoning_effort=medium, thinking_max_tokens=1536), greedy temperature=0.0 across 3 stratified
+    evaluation seeds (--seeds=42,43,44), BF16 SDPA. Accompanying composites: Tier-1 Perception 68.57% -> 78.27%
+    (+9.70 pp), RF-ODv2 fresh dense multi-class mAP50 1.62% -> 29.80% (+28.18 pp single-pass; >36.92% with 3x3@560 SAHI
+    tiling), General Retention 65.82% -> 68.49% (+2.67 pp; IFEval 89.50% -> 92.50%, MMLU-Pro 60.71% -> 65.36%).
+  points:
+    - {label: "RefCOCO-m (acc@50)", baseline: 73.20, value: 93.60}
+    - {label: "CountBench (exact_match)", baseline: 71.20, value: 78.00}
+    - {label: "COCO-Det (f1@50)", baseline: 40.66, value: 61.49}
+    - {label: "OCRBench (accuracy)", baseline: 76.80, value: 77.60}
+    - {label: "CV-Bench (accuracy)", baseline: 81.00, value: 80.67}
+    - {label: "BEHAVIOR-Ground (acc@50)", baseline: 18.67, value: 29.33}
+    - {label: "BEHAVIOR-VQA (accuracy)", baseline: 36.67, value: 40.67}
+    - {label: "RF-ODv2 Fresh Dense OD (mAP@50)", baseline: 1.62, value: 29.80}
+    - {label: "MMMU (accuracy)", baseline: 56.25, value: 52.50}
+    - {label: "RealWorldQA (accuracy)", baseline: 56.80, value: 63.60}
+    - {label: "MMLU-Pro (accuracy)", baseline: 60.71, value: 65.36}
+    - {label: "IFEval (prompt_strict)", baseline: 89.50, value: 92.50}
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: "mkotyushev/nemotron-3.5-bolt-vl-e4b-halo-r2"
+  recipe: "examples/sft/gemma4/sft-nemotron-bolt-e4b-grounding-dynres-lora.yaml"
+  command: >-
+    torchrun --nproc_per_node=1 scripts/training/sft.py
+    examples/sft/gemma4/sft-nemotron-bolt-e4b-grounding-dynres-lora.yaml --vlm_fused_head_loss=true
+    --train_sampling_strategy=group_by_length --per_device_train_batch_size=16 --gradient_accumulation_steps=2
+    --seed=42 --report_to=none && torchrun --nproc_per_node=2 scripts/training/preference/smpo.py
+    examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-rlvr-dynres-lora.yaml --seed=42 --report_to=none
+  dataset: "mkotyushev/halo-bolt-grounding-100k-v2-dual"
+  dataset_code: "scripts/before_training/build_grounding_100k.py"
+  generated_with:
+    - "local: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 (2,500 self-thought gate anchors & on-policy VLM-SMPO rollouts)"
+  eval_command: >-
+    python scripts/eval/run_vision_eval.py --backend=hf --model_id=nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16
+    --adapter_dir=mkotyushev/nemotron-3.5-bolt-vl-e4b-halo-r2 --bolt_soft_token_range=280,1120 --eval_version=v3
+    --max_image_side=0 --rf_odv2_max_image_side=0 --rf_odv2_dataset=mkotyushev/rf-odv2-local --thinking_mode=on
+    --reasoning_effort=medium --seeds=42,43,44 --batch_size=6 --text_batch_size=12 --output_dir=/tmp/eval_ft_nemotron_3seed
+  eval_data: "https://huggingface.co/datasets/mkotyushev/rf-odv2-local (plus public HF benchmarks: moondream/refcoco-m, vikhyatk/CountBenchQA, detection-datasets/coco, echo840/OCRBench, nyu-visionx/CV-Bench, behavior-spatial-benchmark/BEHAVIOR-Spatial, MMMU/MMMU, xai-org/RealworldQA, TIGER-Lab/MMLU-Pro, google/IFEval)"
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Nebius (1x RTX PRO 6000 Blackwell 96 GB for Stage-1 E065 109.2k discrete dynamic-resolution SFT and Stage-2 Round-1 VLM-SMPO); Modal (GPU development bursts, cross-family Stage-1 ablations, and reference verification); NVIDIA Brev (2x H100 NVL 96 GB for Stage-2 Round-2 pure on-policy VLM-SMPO, 3-seed Eval v3 + SAHI benchmarks, and Qwen3.5-9B cross-architecture recipe validation); Hugging Face Jobs & Buckets (artifact/dataset storage and H200 SMPO baselines); Lovable (interactive writeup and benchmark hub)."
+  url: ""
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
 final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {model: "mistralai/Ministral-3-8B-Instruct-2512-BF16"}
+builds_on: []
+writeup: ""
+artifacts: []
+agents:
+  - {name: "Antigravity", model: "Gemini 4 Neon (High)"}
+  - {name: "Antigravity", model: "Claude Opus 5.5 (High)"}
+notes: >-
+  Cross-architecture generality of the exact 100k Stage-1 LM-only LoRA + 2-round VLM-SMPO recipe is verified across 4
+  models spanning 3 VLM architectures: Nemotron-3.5-Bolt-E4B (Gemma-4 shared-KV dual-mode), Ministral-3-3B & 8B
+  (Pixtral ViT), and Qwen3.5-9B (hybrid GatedDeltaNet + full attention), plus downstream agentic remote sensing
+  segmentation with SAM 3 (Mapflow Interactive).
+limitations: >-
+  LM-only LoRA freezes the Gemma-4 vision/audio towers and 54 shared-KV tensors to prevent general capability
+  forgetting, so sub-patch tiny objects (<16px) benefit further from Option-1 3x3@560 SAHI inference tiling
+  (scripts/eval/sahi_tiling.py, +7.32 pp on RF-ODv2). Thinking mode uses up to 1,536 reasoning tokens (21.2% truncation
+  on multi-image MMMU diagrams; raising thinking_max_tokens to 3072 recovers long-chain academic reasoning).
+extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"}
