@@ -115,7 +115,7 @@ finetune:
     --max_image_side=0 --rf_odv2_max_image_side=0 --rf_odv2_dataset=mkotyushev/rf-odv2-local --thinking_mode=on
     --reasoning_effort=medium --seeds=42,43,44 --batch_size=6 --text_batch_size=12 --output_dir=/tmp/eval_ft_nemotron_3seed
   eval_data: "https://huggingface.co/datasets/mkotyushev/rf-odv2-local (plus public HF benchmarks: moondream/refcoco-m, vikhyatk/CountBenchQA, detection-datasets/coco, echo840/OCRBench, nyu-visionx/CV-Bench, behavior-spatial-benchmark/BEHAVIOR-Spatial, MMMU/MMMU, xai-org/RealworldQA, TIGER-Lab/MMLU-Pro, google/IFEval)"
-  post: ""
+  post: "https://x.com/mkotyushev/status/2132191474079223856"
 
 partner:
   used: >-
@@ -129,14 +129,14 @@ partner:
     49.8 GB buckets and Hub model/dataset/trajectory hosting); OpenRouter ($4.08, baseline calibration); Firecrawl
     (154 cr) and Tavily (33 cr) for dataset provenance and literature discovery; Lovable (interactive writeup and
     benchmark hub); plus 100+ local RTX 3090 GPU-hours ($0).
-  url: ""
+  url: "https://haloscale.lovable.app/"
   video: ""
 
 final_review: false
 trajectories:
   - "https://huggingface.co/datasets/mkotyushev/halo-competition-trajectories/resolve/main/trajectories-ft-nemotron.tar.gz"
 builds_on: []
-writeup: ""
+writeup: "https://haloscale.lovable.app/"
 artifacts:
   - "competition/artifacts/ft-nemotron/eval_v3_3seed_bolt_base_think.summary.json"
   - "competition/artifacts/ft-nemotron/eval_v3_3seed_e066_bolt_r2_ep1_think.summary.json"
