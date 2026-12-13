@@ -12,6 +12,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Best-use tracks: modal, lovable
 - Team lead: @mkotyushev
 - Branch of the public fork that holds the final code: opt-mistral
+- Agent trajectories: `https://huggingface.co/datasets/mkotyushev/halo-competition-trajectories/resolve/main/trajectories-opt-mistral.tar.gz`
 
 ## What changed and why
 
