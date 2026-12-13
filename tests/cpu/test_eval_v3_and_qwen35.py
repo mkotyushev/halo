@@ -135,7 +135,7 @@ def test_load_rf_odv2_local_isolates_split_parquet_shards(monkeypatch) -> None:
         calls.append({"name": name, "kwargs": dict(kwargs)})
         return [
             {
-                "item_id": "rf_0",
+                "image_id": "rf_0",
                 "image": img,
                 "width": 64,
                 "height": 64,
