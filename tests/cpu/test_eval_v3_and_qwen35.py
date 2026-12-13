@@ -6,10 +6,14 @@ import glob
 import os
 from pathlib import Path
 
+from PIL import Image
+from transformers import AutoTokenizer
+
+import scripts.eval.vision_benchmarks as vb
 from halo.data.pipeline.prompt_completion import render_prompt_completions
 from scripts.before_training.build_vlm_rlvr_pairs import parse_args as parse_rlvr_args
 from scripts.eval.run_vision_eval import parse_args as parse_eval_args
-from scripts.eval.sahi_tiling import make_grid_tiles, merge_boxlist_sahi_predictions
+from scripts.eval.sahi_tiling import make_grid_tiles
 from scripts.eval.vision_benchmarks import (
     DEFAULT_SAMPLING_SEED,
     _stratified_indices,
@@ -40,8 +44,7 @@ def test_eval_cli_accepts_singular_seed_and_plural_seeds() -> None:
 
 
 def test_sahi_grid_and_merge() -> None:
-    from PIL import Image
-    img = Image.new('RGB', (1000, 800))
+    img = Image.new("RGB", (1000, 800))
     tiles = make_grid_tiles(img, grid_n=3, overlap=0.2)
     assert len(tiles) == 9
     _, x0, y0, x1, y1 = tiles[0]
@@ -71,7 +74,6 @@ def test_qwen35_nothink_template_prefix_invariant() -> None:
     snaps = sorted(glob.glob(str(Path(hub_cache) / "models--Qwen--Qwen3.5-9B" / "snapshots" / "*")))
     if not snaps:
         return
-    from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(snaps[0])
     tpl = Path("jinja-templates/qwen3/qwen3.5-nothink-default.jinja").read_text(encoding="utf-8")
     tok.chat_template = tpl
@@ -90,10 +92,6 @@ def test_qwen35_nothink_template_prefix_invariant() -> None:
 
 
 def test_stratified_task_loaders_accept_sampling_seed(monkeypatch, tmp_path) -> None:
-    import json
-    from PIL import Image
-    import scripts.eval.vision_benchmarks as vb
-
     img = Image.new("RGB", (32, 32), color=(120, 80, 40))
 
     class FakeHFDataset:
