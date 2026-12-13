@@ -132,7 +132,7 @@ partner:
   url: "https://haloscale.lovable.app/"
   video: ""
 
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/mkotyushev/halo-competition-trajectories/resolve/main/trajectories-ft-nemotron.tar.gz"
 builds_on: []
