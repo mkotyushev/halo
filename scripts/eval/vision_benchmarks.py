@@ -900,7 +900,16 @@ def load_rf_odv2_local(
         raise FileNotFoundError(f"RF-ODv2 Parquet file not found: {dataset_source}")
     else:
         resolved_split = split or ("rot35" if is_rot else "test")
-        ds = load_dataset(dataset_source, split=resolved_split)
+        try:
+            # Restrict to the requested split's Parquet shards so sibling splits with
+            # extra columns (e.g. rot35 angle_deg/source_image_id) do not trigger CastError.
+            ds = load_dataset(
+                dataset_source,
+                data_files={resolved_split: f"data/{resolved_split}-*.parquet"},
+                split=resolved_split,
+            )
+        except (FileNotFoundError, ValueError):
+            ds = load_dataset(dataset_source, split=resolved_split)
         rows = [ds[i] for i in range(len(ds))]
 
     items: list[EvalItem] = []

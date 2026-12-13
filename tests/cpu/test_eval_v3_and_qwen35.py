@@ -125,3 +125,31 @@ def test_stratified_task_loaders_accept_sampling_seed(monkeypatch, tmp_path) -> 
     m42 = [it.item_id for it in vb.load_mmlu_pro(6, sampling_seed=vb.resolve_sampling_seed(42))]
     m43 = [it.item_id for it in vb.load_mmlu_pro(6, sampling_seed=vb.resolve_sampling_seed(43))]
     assert len(m42) == 6 and len(m43) == 6 and m42 != m43
+
+
+def test_load_rf_odv2_local_isolates_split_parquet_shards(monkeypatch) -> None:
+    calls: list[dict[str, object]] = []
+    img = Image.new("RGB", (64, 64), color=(100, 120, 140))
+
+    def fake_load_dataset(name, *args, **kwargs):
+        calls.append({"name": name, "kwargs": dict(kwargs)})
+        return [
+            {
+                "item_id": "rf_0",
+                "image": img,
+                "width": 64,
+                "height": 64,
+                "task_classes_json": '["car"]',
+                "annotations_json": '[{"label": "car", "bbox_norm1000": [10, 20, 100, 200]}]',
+            }
+        ]
+
+    monkeypatch.setattr(vb, "load_dataset", fake_load_dataset)
+    items = vb.load_rf_odv2_local("mkotyushev/rf-odv2-local", limit=5)
+    assert len(items) == 1
+    assert calls[0]["name"] == "mkotyushev/rf-odv2-local"
+    assert calls[0]["kwargs"] == {"data_files": {"test": "data/test-*.parquet"}, "split": "test"}
+
+    rot_items = vb.load_rf_odv2_local("mkotyushev/rf-odv2-local", limit=5, task_name="rf_odv2_local_rot35")
+    assert len(rot_items) == 1
+    assert calls[1]["kwargs"] == {"data_files": {"rot35": "data/rot35-*.parquet"}, "split": "rot35"}
