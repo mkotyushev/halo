@@ -7,6 +7,9 @@
 - Best-use tracks: modal, nebius, lovable
 - Team lead: @mkotyushev
 - Branch of the public fork that holds the final code: ft-nemotron
+- Checkpoint: `mkotyushev/nemotron-3.5-bolt-vl-e4b-halo-r2`
+- Training / Eval datasets: `mkotyushev/halo-bolt-grounding-100k-v2-dual`, `mkotyushev/rf-odv2-local`
+- Agent trajectories: `https://huggingface.co/datasets/mkotyushev/halo-competition-trajectories/resolve/main/trajectories-ft-nemotron.tar.gz`
 
 ## What changed and why
 

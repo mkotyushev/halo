@@ -119,18 +119,22 @@ finetune:
 
 partner:
   used: >-
-    Modal ($232.29 total competition spend across sweeps, cross-family ablations, and 100k runs); Nebius AI Cloud
-    ($25.00, 1x RTX PRO 6000 Blackwell 96 GB for Stage-1 E065 109.2k discrete dynamic-resolution SFT and Stage-2 R1
-    E066 VLM-SMPO) and Nebius Token Factory ($1.32, Qwen/Qwen3.8-27B teacher calibration and SAM 3 trace audit);
-    NVIDIA Brev (~15.5h on 2x H100 NVL 96 GB for Stage-2 R2 pure on-policy VLM-SMPO, 3-seed Eval v3 + SAHI benchmarks,
-    and Qwen3.5-9B E069 cross-architecture validation); Hugging Face Jobs & Buckets ($149.58, 26.4h H200/Blackwell
-    compute plus Hub model/dataset hosting); OpenRouter ($4.08, baseline calibration); Firecrawl (154 cr) and Tavily
-    (33 cr) for dataset provenance and literature discovery; Lovable (interactive writeup and benchmark hub).
+    Modal ($232.29 total competition spend, ~$89.35 ft-nemotron across sweeps, cross-family ablations, and 100k runs);
+    Nebius AI Cloud ($25.60 from external $25.00 Developer Program grant, -$0.60 final balance, 1x RTX PRO 6000
+    Blackwell 96 GB for Stage-1 E065 109.2k discrete dynamic-resolution SFT and Stage-2 R1 E066 VLM-SMPO) and Nebius
+    Token Factory ($1.32, Qwen/Qwen3.8-27B teacher calibration and SAM 3 trace audit); NVIDIA Brev ($102.05 from $100.00
+    competition grant, -$2.05 final balance, ~15.5 node-hours on 2x H100 NVL 96 GB for Stage-2 R2 pure on-policy
+    VLM-SMPO, 3-seed Eval v3 + SAHI benchmarks, and Qwen3.5-9B E069 cross-architecture validation); Hugging Face Jobs &
+    Hub ($152.03 total billed across 15 Jobs / 34.2 GPU-h including $126.65 across 13 ft-nemotron Jobs / 30.3 GPU-h plus
+    49.8 GB buckets and Hub model/dataset/trajectory hosting); OpenRouter ($4.08, baseline calibration); Firecrawl
+    (154 cr) and Tavily (33 cr) for dataset provenance and literature discovery; Lovable (interactive writeup and
+    benchmark hub); plus 100+ local RTX 3090 GPU-hours ($0).
   url: ""
   video: ""
 
 final_review: false
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/mkotyushev/halo-competition-trajectories/resolve/main/trajectories-ft-nemotron.tar.gz"
 builds_on: []
 writeup: ""
 artifacts:
