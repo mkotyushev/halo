@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -28,7 +28,7 @@ track: "opt-mistral"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal"]
+partner_tracks: ["modal", "lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Fused Mistral3/Ministral3 FLCE, GQA/MLA RoPE & Triton AdamWBF16, NVLink/FP8 loading, and Arrow data bakes"
@@ -188,7 +188,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal (1x B200 for the 3-repeat 12-point ministral-3-8b-sft-full-1gpu SFT sweep and 200-step loss-parity verification; 8x B200 for the 3-repeat Ministral-3-8B BF16 NVLink broadcast and native static-FP8 weight-loading benchmark; 1x H100 with 16 pinned CPUs for the 3-repeat mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 reference runs; plus 4x H200 parity bursts)"
+  used: "Modal (1x B200 for the 3-repeat 12-point ministral-3-8b-sft-full-1gpu SFT sweep and 200-step loss-parity verification; 8x B200 for the 3-repeat Ministral-3-8B BF16 NVLink broadcast and native static-FP8 weight-loading benchmark; 1x H100 with 16 pinned CPUs for the 3-repeat mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 reference runs; plus 4x H200 parity bursts); Hugging Face Jobs (cross-family verification of qwen3-4b-sft-1gpu on 1x H200 and qwen3.5-35b-a3b-sft-ep8 preview on 8x H200); Lovable (interactive writeup and benchmark hub)."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -233,14 +233,23 @@ artifacts:
   - "competition/artifacts/qwen3.5-35b-a3b-sft-ep8-preview/result.json"
 agents:
   - {name: "Antigravity", model: "Gemini 4 Carbon (High)"}
-  - {name: "Antigravity", model: "Gemini 4 Neon (High)"}
+  - {name: "Antigravity", model: "Gemini 4 Neon (XHigh)"}
   - {name: "Antigravity", model: "Claude Opus 5.5 (High)"}
+  - {name: "Gemini Web", model: "Gemini"}
 notes: >-
-  Full 12-point interleaved 3-repeat sweep command on HEAD:
+  Full 12-point interleaved 3-repeat sweep command on HEAD (pre-baked fixed-date UltraChat data via
+  scripts/benchmarks/opt_mistral/configs/ministral-3-8b-sft-full-1gpu.yaml; peak per-point speedup 1.4046x at seq 2k,
+  largest batch that fits (32), 13917.5 to 19548.1 tokens/s/GPU):
   python scripts/benchmarks/opt_mistral/runner.py run ministral-3-8b-sft-full-1gpu --base 70cd62be9e925056afac9b8fa005bb72573079f8 --repeats 3.
+  Note that run.command runs the single 4096x1 point directly on stock examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml
+  with online wrapped packing (--dataset_ratio=0.01) so the exact same command executes unmodified on both base_commit
+  and HEAD without requiring opt_mistral's pre-baked sweep harness.
   Companion benchmarks archived under artifacts (all against base_commit 70cd62be9e925056afac9b8fa005bb72573079f8):
-  (1) 200-step 4096x1 loss-parity verification on Modal 1x B200: 11403.53 to 14560.02 tok/s/GPU (1.2768x), mean loss
-  1.121572 vs 1.121055 (mean abs diff 0.004323, step-200 loss 1.678095 vs 1.678011);
+  (1) 200-step 4096x1 loss-parity verification on Modal 1x B200 (loss_parity_200steps.json): 11403.53 to 14560.02
+  tok/s/GPU (1.2768x); finite_loss, batch_digests, order, data, and step1_loss all passed, 200-step mean loss agreed
+  within 0.046% (1.121572 vs 1.121055, mean abs diff 0.004323), and step-200 loss was 1.678095 vs 1.678011, while a
+  single late step reached max_abs_loss_diff 0.06746 which triggered the single-repeat (no-spread) 1% floor
+  (loss_band: false);
   (2) ministral-3-8b-sft-fsdp8 weight loading (3 repeats after 1 warm-up on Modal 8x B200 from local NVMe): median load
   dropped from 7.6942 s (base BF16 eager, warm-up 70.3088 s) to 2.3613 s (head BF16 lazy NVLink broadcast, warm-up
   2.3331 s, 3.258x median and 30.1x warm-up speedup, bitwise-identical SHA-256 across all 8 ranks) and 2.4202 s
