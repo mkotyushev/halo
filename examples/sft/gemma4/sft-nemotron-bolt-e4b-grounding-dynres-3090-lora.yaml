@@ -22,7 +22,7 @@ vlm_fused_head_loss: true
 offload_frozen_aux_modules: true
 
 # --- Dataset ---
-dataset: /srv/fast/halo-data/bolt_100k_v2_dual/hf_dataset
+dataset: mkotyushev/halo-bolt-grounding-100k-v2-dual
 conversation_field: messages
 images_field: images
 remove_unused_columns: false

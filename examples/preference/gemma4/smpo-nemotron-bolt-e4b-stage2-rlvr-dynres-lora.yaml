@@ -10,8 +10,8 @@ attn_implementation: sdpa
 image_soft_token_range: "280,1120"
 image_soft_token_jitter_prob: 0.25
 
-# --- Dataset ---
-dataset: /tmp/halo_work/bolt_dynres_r1_smpo_pairs/hf_dataset
+# --- Dataset (built by scripts/before_training/build_vlm_rlvr_pairs.py --output_dir=/tmp/halo-ft-nemotron-r1-smpo-pairs) ---
+dataset: /tmp/halo-ft-nemotron-r1-smpo-pairs/hf_dataset
 
 # --- PEFT (LM-only LoRA: preserves Gemma-4 vision/audio towers and general retention) ---
 use_peft: true

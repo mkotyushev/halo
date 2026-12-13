@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_from_disk
+from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_dataset, load_from_disk
 from datasets import Image as ImageFeature
 
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -163,7 +163,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional Gemma-4 / Bolt dynamic soft-token range 'MIN,MAX' (e.g. '280,1120') for rollout mining.",
     )
-    parser.add_argument("--source_dataset", type=str, required=True, help="Input save_to_disk HF DatasetDict dir.")
+    parser.add_argument(
+        "--source_dataset",
+        type=str,
+        required=True,
+        help="Input save_to_disk HF DatasetDict dir or HuggingFace Hub dataset ID.",
+    )
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory outside repo tree.")
     parser.add_argument(
         "--rl_round",
@@ -723,7 +728,11 @@ def main(argv: list[str] | None = None) -> None:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    src_ds = load_from_disk(args.source_dataset)
+    src_ds = (
+        load_from_disk(args.source_dataset)
+        if Path(args.source_dataset).exists()
+        else load_dataset(args.source_dataset)
+    )
     if not isinstance(src_ds, DatasetDict):
         raise ValueError(f"Expected DatasetDict at {args.source_dataset}, got {type(src_ds).__name__}")
 

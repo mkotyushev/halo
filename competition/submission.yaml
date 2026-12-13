@@ -1,8 +1,10 @@
 # Halo Competition submission: competition/submission.yaml (ft-nemotron).
+# Submit by pushing final code, with this file filled in, to your public fork before the cutoff:
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC).
 schema: 1
 
 track: "ft-nemotron"
-partner_tracks: ["nebius", "modal", "lovable"]
+partner_tracks: ["modal", "nebius", "lovable"]
 title: "Unlocking Latent Dual-Mode Native-Resolution Dense Spatial Grounding on Nemotron-3.5-Bolt-E4B via 100k SFT + 2-Round VLM-SMPO"
 description: >-
   Unlocks the dormant 1,411 vision/audio tensors inside nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 across discrete native
@@ -23,16 +25,14 @@ base_commit: "4a6c0a60420262c1da8de11b32277a0d1bc1581b"
 
 run:
   command: >-
-    python scripts/training/sft.py examples/sft/qwen3_5/qwen3.5-9b-vl-docvqa.yaml
-    --model_name_or_path=nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 --attn_implementation=sdpa --use_peft=true
-    --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
-    --assistant_message_template='<|turn>model' --pad_token='<pad>' --eos_token='<turn|>'
-    --max_length=2048 --per_device_train_batch_size=1 --gradient_accumulation_steps=1 --max_steps=10
-    --eval_strategy=no --save_strategy=no --overwrite_output_dir=true --output_dir=/tmp/ft-nemotron-smoke --report_to=none
+    torchrun --nproc_per_node=1 scripts/training/sft.py
+    examples/sft/gemma4/sft-nemotron-bolt-e4b-grounding-dynres-lora.yaml --vlm_fused_head_loss=true
+    --train_sampling_strategy=group_by_length --per_device_train_batch_size=16 --gradient_accumulation_steps=2
+    --seed=42 --output_dir=/tmp/ft-nemotron-sft --report_to=none
   config: "examples/sft/gemma4/sft-nemotron-bolt-e4b-grounding-dynres-lora.yaml"
   gpus: 1
-  hardware: "H100"
-  minutes: 4
+  hardware: "RTX 6000 PRO"
+  minutes: 290
 
 result:
   metric: "tier1_perception (5-benchmark macro average: RefCOCO-m, CountBench, COCO-Det, OCRBench, CV-Bench)"
@@ -44,14 +44,20 @@ result:
   conditions: >-
     Eval v3 unclamped native discrete soft-token resolution [280, 1120] (max_image_side=0, rf_odv2_max_image_side=0),
     Thinking ON (reasoning_effort=medium, thinking_max_tokens=1536), greedy temperature=0.0 across 3 stratified
-    evaluation seeds (--seeds=42,43,44), BF16 SDPA (Headliner E066-R2 Ep1 rank-128 composed LoRA). Accompanying 3-seed
-    composites (mean ± std): All-12 macro average 55.86% ± 0.19% -> 64.40% ± 0.31% (+8.54 pp, zero regressions across
-    all 12 tasks), Tier-1 Perception 69.00% ± 0.73% -> 77.85% ± 0.31% (+8.85 pp), Tier-2 Fresh Spatial 20.75% ± 0.46% ->
-    37.41% ± 2.20% (+16.66 pp; RF-ODv2 mAP@50 3.36% -> 29.57% single-pass with 0.00% loop collapse, and 37.87% Think /
-    38.45% NoThink with 3x3@560 SAHI tiling on seed=42), General Retention 65.77% ± 0.20% -> 67.83% ± 1.13% (+2.06 pp
-    positive transfer across MMMU, RealWorldQA, MMLU-Pro, and IFEval). Fast NoThink mode (seed=42) also rises from
-    45.96% -> 58.85% All-12 (Tier-1 51.23% -> 74.04%, RefCOCO-m 29.20% -> 94.40%, COCO-Det 23.93% -> 68.20%, RF-ODv2
-    0.92% -> 30.58%).
+    evaluation seeds (--seeds=42,43,44), BF16 SDPA on 1x NVIDIA H100 NVL (Headliner E066-R2 Ep1 rank-128 composed LoRA;
+    Stage-1 SFT and Stage-2 R1 SMPO trained on 1x RTX 6000 PRO, Stage-2 R2 SMPO trained on 2x H100 NVL). Accompanying
+    3-seed composites (mean ± std): All-12 macro average 55.86% ± 0.19% -> 64.40% ± 0.31% (+8.54 pp, zero regressions
+    across all 12 tasks), Tier-1 Perception 69.00% ± 0.73% -> 77.85% ± 0.31% (+8.85 pp), Tier-2 Fresh Spatial
+    20.75% ± 0.46% -> 37.41% ± 2.20% (+16.66 pp; RF-ODv2 mAP@50 3.36% -> 29.57% single-pass with 0.00% loop collapse,
+    and 37.87% Think / 38.45% NoThink with 3x3@560 SAHI tiling on seed=42), General Retention 65.77% ± 0.20% ->
+    67.83% ± 1.13% (+2.06 pp positive transfer across MMMU, RealWorldQA, MMLU-Pro, and IFEval). Per-benchmark 3-seed
+    mean ± std (Base -> Ours): RefCOCO-m 75.07% ± 0.68% -> 93.07% ± 0.68%, CountBench 73.47% ± 0.19% ->
+    75.47% ± 1.05%, COCO-Det 37.09% ± 2.16% -> 61.21% ± 3.67%, OCRBench 77.60% ± 0.00% -> 77.60% ± 0.33%, CV-Bench
+    81.78% ± 1.77% -> 81.89% ± 2.27%, BEHAVIOR-Ground 15.78% ± 1.57% -> 35.78% ± 4.88%, BEHAVIOR-VQA 43.11% ± 0.63% ->
+    46.89% ± 1.75%, RF-ODv2 3.36% ± 0.00% -> 29.57% ± 0.00%, MMMU 51.39% ± 0.52% -> 53.75% ± 1.48%, RealWorldQA
+    60.00% ± 2.29% -> 62.93% ± 3.22%, MMLU-Pro 60.36% ± 1.34% -> 61.79% ± 4.30%, IFEval 91.33% ± 1.65% ->
+    92.83% ± 1.55%. Fast NoThink mode (seed=42) also rises from 45.96% -> 58.85% All-12 (Tier-1 51.23% -> 74.04%,
+    RefCOCO-m 29.20% -> 94.40%, COCO-Det 23.93% -> 68.20%, RF-ODv2 0.92% -> 30.58%).
   points:
     - {label: "RefCOCO-m (acc@50)", baseline: 75.07, value: 93.07}
     - {label: "CountBench (exact_match)", baseline: 73.47, value: 75.47}
@@ -80,12 +86,25 @@ finetune:
     torchrun --nproc_per_node=1 scripts/training/sft.py
     examples/sft/gemma4/sft-nemotron-bolt-e4b-grounding-dynres-lora.yaml --vlm_fused_head_loss=true
     --train_sampling_strategy=group_by_length --per_device_train_batch_size=16 --gradient_accumulation_steps=2
-    --seed=42 --report_to=none && torchrun --nproc_per_node=2 scripts/training/preference/smpo.py
-    examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-rlvr-dynres-lora.yaml --seed=42 --report_to=none
+    --seed=42 --output_dir=/tmp/halo-ft-nemotron-stage1-sft --report_to=none
+    && python scripts/after_training/merge_peft_adapters.py --adapter_dir=/tmp/halo-ft-nemotron-stage1-sft
+    --output_dir=/tmp/halo-ft-nemotron-stage1-merged
+    && python scripts/before_training/build_vlm_rlvr_pairs.py --model_id=/tmp/halo-ft-nemotron-stage1-merged
+    --bolt_soft_token_range=280,1120 --source_dataset=mkotyushev/halo-bolt-grounding-100k-v2-dual
+    --output_dir=/tmp/halo-ft-nemotron-r1-smpo-pairs --rl_round=1 --seed=42
+    && torchrun --nproc_per_node=1 scripts/training/preference/smpo.py
+    examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-rlvr-dynres-lora.yaml
+    --model_name_or_path=/tmp/halo-ft-nemotron-stage1-merged --output_dir=/tmp/halo-ft-nemotron-r1-smpo --seed=42
+    --report_to=none
+    && python scripts/after_training/merge_peft_adapters.py --adapter_dir=/tmp/halo-ft-nemotron-r1-smpo
+    --output_dir=/tmp/halo-ft-nemotron-r1-merged
+    && python scripts/before_training/build_vlm_rlvr_pairs.py --model_id=/tmp/halo-ft-nemotron-r1-merged
+    --bolt_soft_token_range=280,1120 --source_dataset=mkotyushev/halo-bolt-grounding-100k-v2-dual
+    --output_dir=/tmp/halo-ft-nemotron-r2-smpo-pairs --rl_round=2 --seed=42
     && torchrun --nproc_per_node=2 scripts/training/preference/smpo.py
-    examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-rlvr-dynres-lora.yaml --model_name_or_path=/work/r1_merged
-    --dataset=/work/bolt_dynres_r2_smpo_pairs/hf_dataset --num_train_epochs=1.0 --learning_rate=1.2e-5
-    --output_dir=checkpoints/smpo-nemotron-bolt-e4b-stage2-r2-ep1-lora --seed=42 --report_to=none
+    examples/preference/gemma4/smpo-nemotron-bolt-e4b-stage2-r2-rlvr-dynres-lora.yaml
+    --model_name_or_path=/tmp/halo-ft-nemotron-r1-merged --output_dir=/tmp/halo-ft-nemotron-r2-smpo --seed=42
+    --report_to=none
   dataset: "mkotyushev/halo-bolt-grounding-100k-v2-dual"
   dataset_code: "scripts/before_training/build_grounding_100k.py"
   generated_with:
@@ -99,7 +118,14 @@ finetune:
   post: ""
 
 partner:
-  used: "Nebius (1x RTX PRO 6000 Blackwell 96 GB for Stage-1 E065 109.2k discrete dynamic-resolution SFT and Stage-2 Round-1 VLM-SMPO); Modal (GPU development bursts, cross-family Stage-1 ablations, and reference verification); NVIDIA Brev (2x H100 NVL 96 GB for Stage-2 Round-2 pure on-policy VLM-SMPO, 3-seed Eval v3 + SAHI benchmarks, and Qwen3.5-9B cross-architecture recipe validation); Hugging Face Jobs & Buckets (artifact/dataset storage and H200 SMPO baselines); Lovable (interactive writeup and benchmark hub)."
+  used: >-
+    Modal ($232.29 total competition spend across sweeps, cross-family ablations, and 100k runs); Nebius AI Cloud
+    ($25.00, 1x RTX PRO 6000 Blackwell 96 GB for Stage-1 E065 109.2k discrete dynamic-resolution SFT and Stage-2 R1
+    E066 VLM-SMPO) and Nebius Token Factory ($1.32, Qwen/Qwen3.8-27B teacher calibration and SAM 3 trace audit);
+    NVIDIA Brev (~15.5h on 2x H100 NVL 96 GB for Stage-2 R2 pure on-policy VLM-SMPO, 3-seed Eval v3 + SAHI benchmarks,
+    and Qwen3.5-9B E069 cross-architecture validation); Hugging Face Jobs & Buckets ($149.58, 26.4h H200/Blackwell
+    compute plus Hub model/dataset hosting); OpenRouter ($4.08, baseline calibration); Firecrawl (154 cr) and Tavily
+    (33 cr) for dataset provenance and literature discovery; Lovable (interactive writeup and benchmark hub).
   url: ""
   video: ""
 
@@ -107,16 +133,30 @@ final_review: false
 trajectories: []
 builds_on: []
 writeup: ""
-artifacts: []
+artifacts:
+  - "competition/artifacts/ft-nemotron/eval_v3_3seed_bolt_base_think.summary.json"
+  - "competition/artifacts/ft-nemotron/eval_v3_3seed_e066_bolt_r2_ep1_think.summary.json"
+  - "competition/artifacts/ft-nemotron/eval_v3_bolt_base_think.summary.json"
+  - "competition/artifacts/ft-nemotron/eval_v3_e066_bolt_r2_ep1_think.summary.json"
+  - "competition/artifacts/ft-nemotron/eval_v3_bolt_base_nothink.summary.json"
+  - "competition/artifacts/ft-nemotron/eval_v3_e066_bolt_r2_ep1_nothink.summary.json"
 agents:
-  - {name: "Antigravity", model: "Gemini 4 Neon (High)"}
+  - {name: "Antigravity", model: "Gemini 4 Neon (XHigh)"}
   - {name: "Antigravity", model: "Claude Opus 5.5 (High)"}
+  - {name: "Hermes", model: "Gemini 4 Neon"}
+  - {name: "Gemini Web", model: "Gemini"}
 notes: >-
-  Cross-architecture generality of the exact 100k Stage-1 LM-only LoRA + 2-round VLM-SMPO recipe is verified across 4
-  models spanning 3 VLM architectures: Nemotron-3.5-Bolt-E4B (Gemma-4 shared-KV dual-mode, +8.54 pp All-12, +8.85 pp
-  Tier-1), Ministral-3-8B (+8.95 pp All-12, +18.27 pp Tier-1) & Ministral-3-3B (+8.71 pp All-12, +16.16 pp Tier-1)
-  (Pixtral ViT), and Qwen3.5-9B (hybrid GatedDeltaNet + full attention), plus downstream agentic remote sensing
-  segmentation with SAM 3 (Mapflow Interactive).
+  Omitting --adapter_dir from finetune.eval_command evaluates the unmodified base model identically; adding
+  --tasks=rf_odv2_local_sahi,coco_det_sahi --seeds=42 reproduces the 3x3@560 SAHI tiling scores. Stage-1 SFT
+  (run.command) completed in 290 min (17,391.5 s) on 1x RTX 6000 PRO (96 GB); on 80 GB H100 use
+  --per_device_train_batch_size=8 --gradient_accumulation_steps=4 for the same effective batch size of 32. The
+  published rank-128 PEFT adapter mkotyushev/nemotron-3.5-bolt-vl-e4b-halo-r2 composes the Stage-1 r=64, R1 SMPO r=32,
+  and R2 SMPO r=32 LM-only LoRA deltas over unmodified nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16. Cross-architecture
+  generality of the exact 100k Stage-1 LM-only LoRA + 2-round VLM-SMPO recipe is verified across 4 models spanning 3
+  VLM architectures: Nemotron-3.5-Bolt-E4B (Gemma-4 shared-KV dual-mode, +8.54 pp All-12, +8.85 pp Tier-1),
+  Ministral-3-8B (+8.95 pp All-12, +18.27 pp Tier-1) & Ministral-3-3B (+8.71 pp All-12, +16.16 pp Tier-1) (Pixtral
+  ViT), and Qwen3.5-9B (hybrid GatedDeltaNet + full attention), plus downstream agentic remote sensing segmentation
+  with SAM 3 (Mapflow Interactive).
 limitations: >-
   LM-only LoRA freezes the Gemma-4 vision/audio towers and 54 shared-KV tensors to prevent general capability
   forgetting, so sub-patch tiny objects (<16px) benefit further from Option-1 3x3@560 SAHI inference tiling

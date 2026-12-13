@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import os
 from pathlib import Path
 
 from halo.data.pipeline.prompt_completion import render_prompt_completions
@@ -64,7 +65,10 @@ def test_rlvr_cli_sharding_and_max_pixels() -> None:
 
 
 def test_qwen35_nothink_template_prefix_invariant() -> None:
-    snaps = sorted(glob.glob("/srv/bulk/ai/hf-cache/hub/models--Qwen--Qwen3.5-9B/snapshots/*"))
+    hub_cache = os.environ.get("HF_HUB_CACHE") or str(
+        Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub"
+    )
+    snaps = sorted(glob.glob(str(Path(hub_cache) / "models--Qwen--Qwen3.5-9B" / "snapshots" / "*")))
     if not snaps:
         return
     from transformers import AutoTokenizer

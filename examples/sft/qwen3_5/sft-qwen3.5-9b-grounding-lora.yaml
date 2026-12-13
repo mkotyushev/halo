@@ -10,7 +10,7 @@ max_pixels: 2560000
 
 # --- Dataset ---
 dataset:
-  - /srv/bulk/ai/halo-data/grounding_100k_v2/hf_dataset
+  - mkotyushev/halo-bolt-grounding-100k-v2-dual
 conversation_field: messages
 images_field: images
 remove_unused_columns: false
@@ -19,7 +19,6 @@ remove_unused_columns: false
 use_peft: true
 lora_r: 64
 lora_alpha: 128
-lora_dropout: 0.05
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
 # --- Training ---
@@ -27,16 +26,12 @@ per_device_train_batch_size: 4
 per_device_eval_batch_size: 2
 gradient_accumulation_steps: 4        # effective batch = 32 on 2x H100
 num_train_epochs: 1.0
-gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
 learning_rate: 8.0e-05
 lr_scheduler_type: cosine
 warmup_steps: 100
 weight_decay: 0.01
-max_grad_norm: 1.0
-bf16: true
-seed: 42
 
 # --- Sequence Length & Memory ---
 max_length: 6144
@@ -48,15 +43,11 @@ vlm_fused_head_loss: true
 output_dir: checkpoints/sft-qwen3.5-9b-grounding-100k-v2-lora
 eval_strategy: steps
 eval_steps: 500
-save_strategy: steps
-save_steps: 500
 save_total_limit: 4
 save_only_model: true
 
 # --- Logging ---
-logging_steps: 10
 logging_first_step: true
-report_to: none
 
 # --- Data ---
 dataloader_num_workers: 4

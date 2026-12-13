@@ -8,7 +8,7 @@ use_liger_kernel: false
 use_peft: false
 
 # --- Dataset (Halo unified VLM save_to_disk DatasetDict: 4,750 train / 250 test) ---
-dataset: /outputs/kill_test_5k/hf_dataset
+dataset: /tmp/halo-distill-data/kill_test_5k/hf_dataset
 conversation_field: messages
 images_field: images
 assistant_message_template: "[/INST]"
@@ -25,7 +25,7 @@ use_chunked_distillation_loss: true
 # --- Stratified Eval & Retention Canary ---
 spatial_task_type_field: task_type
 stratify_eval_by_task_type: true
-retention_canary_doc_anchors: /outputs/kill_test_5k_spatial_targets_v2/doc_canary_anchors.pt
+retention_canary_doc_anchors: /tmp/halo-distill-data/kill_test_5k_spatial_targets_v2/doc_canary_anchors.pt
 
 # --- Training (2 epochs @ eff_bs=32) ---
 per_device_train_batch_size: 4

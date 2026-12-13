@@ -13,7 +13,7 @@ image_soft_token_jitter_prob: 0.25
 
 # --- Dataset ---
 dataset:
-  - /srv/fast/halo-data/bolt_100k_v2_dual/hf_dataset
+  - mkotyushev/halo-bolt-grounding-100k-v2-dual
 conversation_field: messages
 images_field: images
 remove_unused_columns: false

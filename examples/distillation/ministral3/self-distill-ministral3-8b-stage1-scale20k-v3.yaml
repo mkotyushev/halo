@@ -11,7 +11,7 @@ use_liger_kernel: false
 use_peft: false
 
 # --- Dataset (Full scale_20k_v3: 20,299 train / 516 test) ---
-dataset: /outputs/scale_20k_v3/hf_dataset
+dataset: /tmp/halo-distill-data/scale_20k_v3/hf_dataset
 conversation_field: messages
 images_field: images
 assistant_message_template: "[/INST]"
@@ -42,7 +42,7 @@ vfm_fg_weight_alpha: 2.0
 concept_aux_coef: 0.08
 vis_anchor_coef: 0.15
 stratify_eval_by_task_type: true
-retention_canary_doc_anchors: /outputs/scale_20k_spatial_targets/doc_canary_anchors.pt
+retention_canary_doc_anchors: /tmp/halo-distill-data/scale_20k_spatial_targets/doc_canary_anchors.pt
 
 # --- Training (2 epochs @ eff_bs=32 -> 1,270 steps, max_length=4096) ---
 per_device_train_batch_size: 4
@@ -63,11 +63,9 @@ output_dir: checkpoints/stage1-scale20k-v3-b2-b5
 overwrite_output_dir: true
 eval_strategy: steps
 eval_steps: 317
-save_strategy: steps
 save_steps: 317
 save_total_limit: 3
 save_only_model: true
-logging_steps: 10
 logging_first_step: true
 enable_efficiency_metrics: true
 dataloader_num_workers: 4

@@ -4,11 +4,11 @@
 # Launch: torchrun --nproc_per_node=1 scripts/training/preference/smpo.py <this config>
 
 # --- Model ---
-model_name_or_path: /mnt/halo/phase3/e030_wiseft_v100_l065
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16 # Override with Stage-1 merged checkpoint
 use_liger_kernel: false
 
-# --- Dataset ---
-dataset: /mnt/halo/phase4/e032_r1_smpo_pairs/hf_dataset
+# --- Dataset (built by scripts/before_training/build_vlm_rlvr_pairs.py --output_dir=/tmp/halo-ministral3-8b-r1-smpo-pairs) ---
+dataset: /tmp/halo-ministral3-8b-r1-smpo-pairs/hf_dataset
 
 # --- PEFT (LM-only LoRA: preserves Stage-1 Pixtral ViT+Projector and protects general retention) ---
 use_peft: true
@@ -20,27 +20,20 @@ lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|
 # chosen_sft_ratio: 1.0 anchors SFT strictly on verified non-looping chosen completions (0% SFT on rejected loops).
 beta: 1.0
 loss_type: smooth_lower_bound
-use_margin_schedule: true
 initial_margin: 0.05
-target_margin: 0.35
 chosen_sft_ratio: 1.0
-lower_clip_percentile: 0.02
-min_log_prob: -2.3
 
 # --- Training ---
 per_device_train_batch_size: 2
 per_device_eval_batch_size: 2
 gradient_accumulation_steps: 8
 num_train_epochs: 2.0
-gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
 learning_rate: 3.0e-05
 lr_scheduler_type: cosine
 warmup_steps: 15
 weight_decay: 0.01
-max_grad_norm: 1.0
-seed: 42
 
 # --- Sequence Lengths ---
 # Pixtral native 1008px image expands to ~1296 tokens; max_prompt_length=2560 leaves 1536 tokens for dense JSON boxes.
@@ -48,10 +41,9 @@ max_length: 4096
 max_prompt_length: 2560
 
 # --- Output ---
-output_dir: /mnt/halo/phase4/e032_r1_smpo_lora
+output_dir: checkpoints/smpo-ministral3-8b-stage2-rlvr-lora
 eval_strategy: steps
 eval_steps: 35
-save_strategy: steps
 save_steps: 70
 save_total_limit: 4
 save_only_model: true
@@ -59,7 +51,6 @@ save_only_model: true
 # --- Logging ---
 logging_steps: 1
 logging_first_step: true
-report_to: none
 
 # --- Data ---
 dataloader_num_workers: 2
