@@ -13,7 +13,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Team lead: @mkotyushev
 - Branch of the public fork that holds the final code: opt-mistral
 - Writeup: `https://haloscale.lovable.app/?tab=opt-mistral`
-- X post: `https://x.com/mkotyushev/status/2132371261707977123`
+- X post: `https://x.com/mkotyushev/status/2132371259191410885`
 - Agent trajectories: `https://huggingface.co/datasets/mkotyushev/halo-competition-trajectories/resolve/main/trajectories-opt-mistral.tar.gz`
 
 ## What changed and why

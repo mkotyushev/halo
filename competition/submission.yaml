@@ -163,7 +163,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "Trains on the multi-turn instruction conversations ([/INST] completion masking) of Halo's shipped Ministral-3 SFT recipe and official SFT reference rows, which FineWeb's raw text cannot replace; FineWeb-Edu (sample-10BT) is measured separately in the archived mistral-small-4-data-processing-cpu16 and mistral-small-4-tokenization-cpu16 reference artifacts."
-  post: "https://x.com/mkotyushev/status/2132371261707977123"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/mkotyushev/status/2132371259191410885"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
